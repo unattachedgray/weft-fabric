@@ -84,6 +84,26 @@
       "bash_deny": [],
       "initiative": "propose",
       "note": "Reads a signal digest written by plain code and files plan packets. Acts on none of them."
+    },
+    "reporter": {
+      "tools": [
+        "read",
+        "write",
+        "tool_search",
+        "mcp__connectors__*"
+      ],
+      "sandbox": true,
+      "network": false,
+      "models": [
+        "deepseek/*",
+        "amm/*",
+        "sd/*"
+      ],
+      "advisors": [],
+      "daily_limit": 4,
+      "bash_deny": [],
+      "initiative": "act",
+      "note": "A scheduled report writer. Code gathers the web sources first; the writer reads them and the read-only connectors server, and writes only in its workspace. No bash, browser or network. Owner decision, 2026-11-09."
     }
   },
   "advisors": {
