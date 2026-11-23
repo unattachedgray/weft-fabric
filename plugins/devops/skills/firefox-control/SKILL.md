@@ -159,6 +159,31 @@ loop cannot see it; capture can. Buffers are bounded (200 responses / 40 MB per
 tab) and dropped when the tab closes. Both are read-only observation; neither
 changes the page.
 
+## The site's own request: `fetch` and `read` (tunnel 0.4.6, 2026-11-23)
+
+When a page's data comes from a JSON request to its own site, ask for that request
+instead of reading the DOM. `fetch URL [--save FILE]` sends it from inside the armed
+tab, with the tab's session and without a navigation; the body goes to stdout or FILE,
+and a status outside 2xx exits 1. It is an injected function, so it works where the
+page CSP blocks `eval`.
+
+- Same origin as the tab only. Another origin is refused before any request, so open
+  or navigate a tab to the site first.
+- GET and HEAD in a research tab. `--post BODY` (with `--header 'K: V'`) works only in
+  a tab the owner armed by hand. Never use it to post, vote or change anything under
+  research permission.
+- `read NAME k=v … [--save FILE]` runs a named read from the tunnel's `reads.json`
+  (`reads` lists them, e.g. `read reddit-thread path=/r/SUB/comments/ID/SLUG/`). It
+  drops session keys such as Reddit's `modhash` and exits 4 on drift: the answer lost
+  its expected field, so fall back to `snapshot` and fix the entry. Add a read there
+  once you have used the same request twice.
+- To find the request a page makes, use `capture`. A raw `fetch` body can hold session
+  tokens; strip them before keeping it.
+- A tab on a JSON document is in Firefox's privileged viewer: `snapshot`, `eval` and
+  `fetch` all fail there with "Missing host permission for the tab". `capture` reads
+  such a body; `fetch` from a normal page of the site avoids the problem.
+- An extension older than 0.4.6 answers `unknown action: fetch`.
+
 ## The tunnel manages its own tabs (0.3.13, owner rule 2026-09-21)
 
 `open` puts every research tab into ONE research window that the extension creates
