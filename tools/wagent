@@ -63,6 +63,8 @@ def doctor(args: list[str]) -> int:
         print(f"  CLIs: {', '.join(report.get('detected_clis', [])) or 'none'}")
         if report.get("changes"):
             print(f"  Repairable drift: {len(report['changes'])} item(s) — run `wagent sync --local`")
+        for note in report.get("notes", []):
+            print(f"  Note: {note}")
         for error in report.get("errors", []):
             print(f"  Problem: {error}")
     return machine.returncode

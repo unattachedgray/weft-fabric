@@ -37,7 +37,7 @@ absolute output path on stdout — surface that path verbatim in your reply so t
 chat renders a `PdfCard` linking to the editor.
 
 ```bash
-bun ~/.claude/skills/pdf-ops/scripts/pdf_ops.ts <verb> [args]
+bun ~/dev/weft-fabric/plugins/content/skills/pdf-ops/scripts/pdf_ops.ts <verb> [args]
 ```
 
 ## Quick Reference
@@ -77,6 +77,6 @@ choose the output path.
 ## Verification
 
 ```bash
-bun ~/.claude/skills/pdf-ops/scripts/pdf_ops.ts info <output>   # confirm page count
-cd ~/.claude/skills/pdf-ops && bun test                          # unit tests
+bun ~/dev/weft-fabric/plugins/content/skills/pdf-ops/scripts/pdf_ops.ts info <output>   # confirm page count
+cd ~/dev/weft-fabric/plugins/content/skills/pdf-ops && bun test                          # unit tests
 ```

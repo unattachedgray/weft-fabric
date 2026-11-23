@@ -54,9 +54,15 @@ def events():
 
 
 def record(**row):
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(HISTORY, 'a') as out:
-        out.write(json.dumps({'when': time.strftime('%Y-%m-%dT%H:%M:%S'), **row}) + '\n')
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(HISTORY, 'a') as out:
+            out.write(json.dumps({'when': time.strftime('%Y-%m-%dT%H:%M:%S'), **row}) + '\n')
+        return True
+    except OSError as exc:
+        print(f'NOTE: could not write deal history at {HISTORY} ({exc}); set XDG_STATE_HOME to a writable path.',
+              file=sys.stderr)
+        return False
 
 
 def rank(seed, key):
@@ -113,7 +119,8 @@ def main():
         known = {w['id'] for w in json.loads((ROOT / 'worlds.json').read_text())}
         if args.brief[1] not in known:
             sys.exit(f'Unknown world: {args.brief[1]}')
-        record(verdict=head[0], id=args.brief[1])
+        if not record(verdict=head[0], id=args.brief[1]):
+            sys.exit(1)
         print(f'{head[0]}: {args.brief[1]}')
     elif head == ['list']:
         for world in json.loads((ROOT / 'worlds.json').read_text()):

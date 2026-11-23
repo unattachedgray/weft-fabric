@@ -226,6 +226,22 @@ def arm_hook(dry: bool) -> None:
 
 # ---------------------------------------------------------------- linking
 
+def report_unmanaged_skills(directory: Path, wanted: set[str], cli_name: str) -> None:
+    """Surface third-party or hand-copied skills in a CLI's skills_dir as a note.
+
+    Never deletes or alters entries weft-fabric does not own; ignores dot-prefixed
+    CLI-internal folders such as Codex's `.system`.
+    """
+    if not directory.is_dir():
+        return
+    unmanaged = sorted(
+        entry.name for entry in directory.iterdir()
+        if not entry.name.startswith(".") and entry.name not in wanted
+    )
+    if unmanaged:
+        notes.append(f"{cli_name}: unmanaged skill(s) outside weft-fabric: {', '.join(unmanaged)}")
+
+
 def prune_repo_links(directory: Path, wanted: set[str], cli_name: str, dry: bool) -> None:
     """Remove symlinks in a skills directory that point into this repo but are
     no longer eligible for this CLI, or dangle. Only repo-owned links are
@@ -403,6 +419,7 @@ def sync_cli(cli: dict, dry: bool, quiet: bool) -> bool:
                 link(src, sk / src.name, dry)
                 wanted_skills.add(src.name)
         prune_repo_links(sk, wanted_skills, name, dry)
+        report_unmanaged_skills(sk, wanted_skills, name)
 
     for adapter in cli.get("post", []):
         cmd = adapter["check"] if dry else adapter["apply"]

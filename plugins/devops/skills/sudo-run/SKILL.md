@@ -27,7 +27,7 @@ Pick a short descriptive name. Use a fresh dir per job so logs don't collide.
 
 ```bash
 SKILL="$HOME/dev/weft-fabric/plugins/devops/skills/sudo-run"
-JOB=~/.claude/sudo-jobs/<short-name>-$(date +%s)
+JOB="${XDG_STATE_HOME:-${TMPDIR:-/tmp}}/sudo-jobs/<short-name>-$(date +%s)"
 mkdir -p "$JOB"
 cat > "$JOB/cmd.sh" <<'EOF'
 set -e

@@ -2,7 +2,6 @@
 name: unslop
 description: Remove AI-cliche style from PUBLISHED prose (articles, news, docs pages) and give it a human voice. Use before shipping any public-facing text, or when the user says "unslop", "AI 문체 제거", or complains text "reads like AI". Not for terminal replies, code comments, or commit messages.
 ---
-
 # Unslop — published prose only
 
 Two halves. The removal half is deterministic — run the linter. The voice half
@@ -13,8 +12,8 @@ ours, grown from our own output.
 ## 1. Run the linter (deterministic, no model call)
 
 ```bash
-python3 "$(dirname "$0")/scripts/unslop-lint.py" <files>     # from the skill dir
-python3 ~/.claude/skills/unslop/scripts/unslop-lint.py FILE.html   # stable path
+python3 "$(dirname "$0")/scripts/unslop-lint.py" <files>                      # from the skill dir
+python3 ~/dev/weft-fabric/plugins/content/skills/unslop/scripts/unslop-lint.py FILE.html   # canonical path
 ```
 
 - Default: findings + exit 1 → treat as a gate for articles and /doc/ pages.
