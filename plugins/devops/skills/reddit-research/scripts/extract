@@ -2,6 +2,7 @@
 """Pull the post body and comments out of a saved Reddit snapshot.
 
     extract DIR/page.html [--min 60]
+    extract DIR/thread.json [--min 60]     (from SWEEP_JSON=1: the whole tree)
 
 Prints the post, then the comments ranked by how many technical terms they
 carry — the comments are where the decision-changing material lives.
@@ -12,11 +13,45 @@ def clean(x):
     x = re.sub(r"<script.*?</script>|<style.*?</style>", " ", x, flags=re.S)
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", x))).strip()
 
+KEY = ("setting", "step", "cfg", "denoise", "sampler", "scheduler", "node",
+       "lora", "vae", "resolution", "actually", "wrong", "instead", "issue",
+       "problem", "fix", "bug", "worse", "better", "tested", "measured")
+
+def from_json(path, floor):
+    """Reddit's own thread JSON: [post listing, comment listing]."""
+    import json
+    post_l, com_l = json.loads(path.read_text())
+    post = post_l["data"]["children"][0]["data"]
+    print("TITLE:", post.get("title", "?"))
+    print(f"r/{post.get('subreddit')} · score {post.get('score')} · {post.get('num_comments')} comments")
+    print("\n=== POST ===\n" + (post.get("selftext") or f"(no self text — {post.get('url', '')})"))
+    out, more = [], 0
+    def walk(children, depth):
+        nonlocal more
+        for c in children:
+            if c.get("kind") == "more":
+                more += c["data"].get("count", 0); continue
+            d = c.get("data", {})
+            t = re.sub(r"\s+", " ", d.get("body") or "").strip()
+            if len(t) > floor and t not in ("[deleted]", "[removed]"):
+                out.append((t, d.get("score") or 0, depth, d.get("is_submitter", False)))
+            r = d.get("replies")
+            if isinstance(r, dict): walk(r["data"]["children"], depth + 1)
+    walk(com_l["data"]["children"], 0)
+    total = len(out)
+    out.sort(key=lambda x: (-sum(k in x[0].lower() for k in KEY), -x[1]))
+    print(f"\n=== {total} COMMENTS (whole tree; {more} more not loaded), most technical first ===")
+    for i, (t, score, depth, op) in enumerate(out, 1):
+        print(f"\n[{i}] (score {score}, depth {depth}{', OP' if op else ''}) {t}")
+    return 0
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__); return 1
     path = pathlib.Path(sys.argv[1])
     floor = int(sys.argv[sys.argv.index("--min") + 1]) if "--min" in sys.argv else 60
+    if path.suffix == ".json":
+        return from_json(path, floor)
     s = path.read_text(errors="replace")
     title = re.search(r"<title>(.*?)</title>", s, re.S)
     print("TITLE:", html.unescape(title.group(1)) if title else "?")
@@ -29,9 +64,6 @@ def main():
         if floor < len(t) < 1400 and t not in seen:
             seen.add(t); out.append(t)
     # Rank, do not truncate: a short specific correction beats a long vague one.
-    KEY = ("setting", "step", "cfg", "denoise", "sampler", "scheduler", "node",
-           "lora", "vae", "resolution", "actually", "wrong", "instead", "issue",
-           "problem", "fix", "bug", "worse", "better", "tested", "measured")
     out.sort(key=lambda t: -sum(k in t.lower() for k in KEY))
     print(f"\n=== {len(out)} COMMENTS, most technical first ===")
     for i, t in enumerate(out, 1):

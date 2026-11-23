@@ -7,7 +7,7 @@ description: Serious-research procedure. Check what past sessions and the vault 
 ## Before and after any search
 
 1. **Look first.** `wrecall --brief "<topic>"` (no LLM, ~25 ms), then full `wrecall` only if it shows something. Answers are leads to verify. If the vault is silent, search the raw Claude Code transcripts across every project: `python3 <this skill>/scripts/session-recall --help`. If it is covered, start from the banked conclusions and do not re-research.
-2. **On a miss, use several sources.** GitHub for reference implementations, official docs for behaviour, Reddit (below) for what people found out. Prefer primary sources. Keep conclusions, not dumps.
+2. **On a miss, use several sources.** GitHub for reference implementations, official docs for behaviour, Reddit (below) for what people found out. Prefer primary sources. Keep conclusions, not dumps. Where the `api-anything` CLI is installed, it reads Hacker News, GitHub, arXiv, YouTube, Mastodon and about a hundred other public sites as JSON over plain HTTP (`api-anything sites`, `api-anything ops <site>`, `api-anything call hacker-news search query=… --fields title,url --max-tier 1`). Label that layer by its source; it does not reach Reddit (`blocked`), so it never stands in for the Reddit layer below.
 3. **Bank what you established.** `wnote <slug> "body"` upserts what is true now; `wnote <slug> --section 기록 --append "- <date> — …"` adds a dated line; long bodies go on stdin. Record the question, the load-bearing findings, the top sources, what you built from them, and label research notes `research`. Sources drift, so date-stamp.
 
 Never call `wrecall` or `wnote` by their `~/dev/weft/...` path; only the owner host has it. Skip this loop for trivial or known tasks.
@@ -157,6 +157,25 @@ the extra request.
 Note for driving the page: Reddit's CSP blocks `eval`, but `click` works —
 `executeScript` with a function is injected, not eval'd. It does not help with
 "More replies" though, because those are `<a href>` links, not expanders.
+
+## The whole tree in one request (`SWEEP_JSON=1`, on trial since 2026-11-23)
+
+A thread URL with `.json?limit=500&raw_json=1` answers the logged-in browser with
+Reddit's own JSON: the post and the nested comment tree, with scores, in the same
+single request the rendered page costs. `SWEEP_JSON=1 scripts/sweep …` reads threads
+that way and saves `tNN/thread.json`; `scripts/extract DIR/thread.json` prints every
+comment with score and depth and says how many stayed behind "more" stubs. Measured
+2026-11-23 on two r/LocalLLaMA threads (39 and 45 comments): the whole tree, nothing
+left unloaded, no challenge, pauses unchanged.
+
+- Firefox shows a JSON document in a privileged viewer, so `snapshot` fails there with
+  "Missing host permission for the tab". The sweep takes the body with
+  `capture start --match .json` before the navigate and `capture read --clear --save`.
+- The JSON carries the session's `modhash`. The sweep strips it before anything is
+  kept; do the same in any hand-made capture.
+- A thread that gives no JSON falls back to the rendered page by itself.
+- It is opt-in because a `.json` navigation is not what a person's browser does. The
+  pacing rules and the governor apply unchanged. Stop at the first challenge.
 
 ## What to bring back
 

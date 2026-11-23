@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Paced Google→Reddit sweep through an armed tab. See SKILL.md for why.
 #   sweep OUTDIR "query one" "query two" ...
+#   SWEEP_JSON=1 sweep ...   threads as JSON (thread.json) instead of page.html
 set -u
 OUT="${1:?usage: sweep OUTDIR query...}"; shift
 mkdir -p "$OUT"; : > "$OUT/log.txt"
@@ -31,6 +32,41 @@ trap '$TC close --tab "$TAB_ID" >/dev/null 2>&1' EXIT
 sleep 3
 grab() { $TC --tab "$TAB_ID" navigate "$2" >/dev/null 2>&1; pause 9 6
          $TC --tab "$TAB_ID" snapshot --save "$OUT/$1" >/dev/null 2>&1; }
+# SWEEP_JSON=1: read a thread as Reddit's own JSON (one request, the whole comment
+# tree up to 500) instead of the rendered page. Firefox shows a JSON document in a
+# privileged viewer that `snapshot` cannot read ("Missing host permission"), so the
+# body is taken with `capture`. Same single request per thread, same pauses.
+JSON_MODE="${SWEEP_JSON:-0}"
+if [ "$JSON_MODE" = 1 ]; then
+  $TC --tab "$TAB_ID" capture start --match '.json' >/dev/null 2>&1 || JSON_MODE=0
+  [ "$JSON_MODE" = 1 ] || say "capture unavailable; reading rendered pages"
+fi
+grab_thread() {
+  if [ "$JSON_MODE" != 1 ]; then grab "$1" "$2"; return; fi
+  $TC --tab "$TAB_ID" navigate "${2%/}/.json?limit=500&raw_json=1" >/dev/null 2>&1; pause 9 6
+  $TC --tab "$TAB_ID" capture read --clear --save "$OUT/$1" >/dev/null 2>&1
+  # The listing carries the session's modhash (a CSRF token): never keep it on disk.
+  python3 - "$OUT/$1" "$2" <<'PYJ'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1]); ok = False
+def scrub(x):
+    if isinstance(x, dict):
+        x.pop("modhash", None)
+        for v in x.values(): scrub(v)
+    elif isinstance(x, list):
+        for v in x: scrub(v)
+for f in sorted(d.glob("resp-*.json")):
+    try: j = json.loads(f.read_text())
+    except Exception: f.unlink(); continue
+    scrub(j)
+    if isinstance(j, list) and len(j) == 2 and not ok:
+        (d / "thread.json").write_text(json.dumps(j)); ok = True
+    f.unlink()
+(d / "url.txt").write_text(sys.argv[2] + "\n") if d.exists() else None
+sys.exit(0 if ok else 1)
+PYJ
+  if [ $? -ne 0 ]; then say "   no JSON for this thread; reading the rendered page"; pause 16 15; grab "$1" "$2"; fi
+}
 
 i=0
 for q in "$@"; do
@@ -53,7 +89,7 @@ PY
   for u in "${urls[@]:-}"; do
     [ -z "$u" ] && continue
     n=$((n+1)); [ "$n" -gt 2 ] && break
-    say "  thread: $u"; grab "t${i}_${n}" "$u"; pause 16 15
+    say "  thread: $u"; grab_thread "t${i}_${n}" "$u"; pause 16 15
   done
   pause 20 21
 done
