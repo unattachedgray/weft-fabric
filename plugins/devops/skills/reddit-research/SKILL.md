@@ -165,8 +165,12 @@ Reddit's own JSON: the post and the nested comment tree, with scores, in the sam
 single request the rendered page costs. `SWEEP_JSON=1 scripts/sweep …` reads threads
 that way and saves `tNN/thread.json`; `scripts/extract DIR/thread.json` prints every
 comment with score and depth and says how many stayed behind "more" stubs. Measured
-2026-11-23 on two r/LocalLLaMA threads (39 and 45 comments): the whole tree, nothing
-left unloaded, no challenge, pauses unchanged.
+2026-11-23 on four threads of 31 to 45 comments, two by `capture` and two by the
+in-page `read` of Browser Tunnel 0.4.6: the whole tree, nothing left unloaded, no
+challenge, pauses unchanged. On threads that small the rendered page gave the same
+comments (20 and 19 past the 60-character floor either way), so there the gain is
+score and depth, not coverage. A busy thread with "More replies" links is where the
+tree should win; that is not measured yet.
 
 - With Browser Tunnel 0.4.6 or later the sweep loads the thread's page as usual
   (`page.html`), then asks for the JSON from inside that page:
