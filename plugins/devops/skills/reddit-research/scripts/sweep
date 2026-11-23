@@ -37,11 +37,24 @@ grab() { $TC --tab "$TAB_ID" navigate "$2" >/dev/null 2>&1; pause 9 6
 # privileged viewer that `snapshot` cannot read ("Missing host permission"), so the
 # body is taken with `capture`. Same single request per thread, same pauses.
 JSON_MODE="${SWEEP_JSON:-0}"
+# Browser Tunnel >= 0.4.6 has `fetch`/`read`: the JSON is asked for from inside the
+# thread's own page, so the page is read as usual and the tree comes with it. An
+# older extension answers "unknown action"; a new one refuses this probe before any
+# request ("same origin only"), so the probe costs no traffic.
+if [ "$JSON_MODE" = 1 ] && $TC --tab "$TAB_ID" fetch 'https://example.invalid/' 2>&1 | grep -q 'same origin only'; then
+  JSON_MODE=fetch; say "json: in-page fetch"
+fi
 if [ "$JSON_MODE" = 1 ]; then
   $TC --tab "$TAB_ID" capture start --match '.json' >/dev/null 2>&1 || JSON_MODE=0
   [ "$JSON_MODE" = 1 ] || say "capture unavailable; reading rendered pages"
 fi
 grab_thread() {
+  if [ "$JSON_MODE" = fetch ]; then
+    grab "$1" "$2"; pause 3 4
+    $TC --tab "$TAB_ID" read reddit-thread "path=${2#https://www.reddit.com}" --save "$OUT/$1/thread.json" >/dev/null 2>>"$OUT/log.txt" \
+      || say "   no JSON for this thread (see the line above); page.html is kept"
+    return
+  fi
   if [ "$JSON_MODE" != 1 ]; then grab "$1" "$2"; return; fi
   $TC --tab "$TAB_ID" navigate "${2%/}/.json?limit=500&raw_json=1" >/dev/null 2>&1; pause 9 6
   $TC --tab "$TAB_ID" capture read --clear --save "$OUT/$1" >/dev/null 2>&1

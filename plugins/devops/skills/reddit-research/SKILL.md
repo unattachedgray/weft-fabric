@@ -168,12 +168,18 @@ comment with score and depth and says how many stayed behind "more" stubs. Measu
 2026-11-23 on two r/LocalLLaMA threads (39 and 45 comments): the whole tree, nothing
 left unloaded, no challenge, pauses unchanged.
 
-- Firefox shows a JSON document in a privileged viewer, so `snapshot` fails there with
-  "Missing host permission for the tab". The sweep takes the body with
-  `capture start --match .json` before the navigate and `capture read --clear --save`.
-- The JSON carries the session's `modhash`. The sweep strips it before anything is
-  kept; do the same in any hand-made capture.
-- A thread that gives no JSON falls back to the rendered page by itself.
+- With Browser Tunnel 0.4.6 or later the sweep loads the thread's page as usual
+  (`page.html`), then asks for the JSON from inside that page:
+  `firefox-control --tab ID read reddit-thread path=/r/SUB/comments/ID/SLUG/ --save F`.
+  `read` runs a named read from the tunnel's `reads.json` (`firefox-control reads`
+  lists them), drops the session's `modhash`, and exits 4 when the answer lost its
+  expected shape: the site changed, so use the page. `fetch URL` is the bare form:
+  the tab's own origin only, GET only in a research tab.
+- With an older extension the sweep navigates to the `.json` URL and takes the body
+  with `capture`, because Firefox shows a JSON document in a privileged viewer where
+  `snapshot` fails with "Missing host permission for the tab". It strips `modhash`
+  itself; do the same in any hand-made capture.
+- A thread that gives no JSON keeps or falls back to the rendered page by itself.
 - It is opt-in because a `.json` navigation is not what a person's browser does. The
   pacing rules and the governor apply unchanged. Stop at the first challenge.
 
