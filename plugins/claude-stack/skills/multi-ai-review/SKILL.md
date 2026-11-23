@@ -43,7 +43,7 @@ scripts/panel detect                       # prompt on stdin
 # env: PANEL_MEMBERS PANEL_TIMEOUT PANEL_KIND PANEL_TARGET PANEL_*_MODEL
 ```
 
-Always set `PANEL_KIND` and `PANEL_TARGET`. Default members are `codex grok`. The owner removed Antigravity, and Cursor is barred since 2026-09-20; both stay callable only by explicit `PANEL_MEMBERS`. Write the prompt to point at real paths, e.g. *"Audit `~/dev/weft-fabric` on disk. Report what you find, with evidence."* A prompt that must reach Grok has to carry its content or use paths outside `/tmp`, because Grok's sandbox has a private `/tmp`.
+Always set `PANEL_KIND` and `PANEL_TARGET`. Default members are `agy codex grok`. The owner brought Antigravity back on 2026-11-20 (Gemini 4 Neon). Cursor is barred since 2026-09-20 and stays callable only by explicit `PANEL_MEMBERS`. Write the prompt to point at real paths, e.g. *"Audit `~/dev/weft-fabric` on disk. Report what you find, with evidence."* A prompt that must reach Grok has to carry its content or use paths outside `/tmp`, because Grok's sandbox has a private `/tmp`.
 
 | CLI | Command | Extract |
 |---|---|---|

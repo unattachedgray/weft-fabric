@@ -33,8 +33,9 @@ cmd_run() {
   # review, normalise to one JSON array, surface disagreement.
   #
   #   usage: panel.sh <prompt-file> [outdir]
-  #   env:   PANEL_TIMEOUT (default 300), PANEL_MEMBERS (default "codex grok")
-  #   (2026-10-22: owner took Antigravity out; Cursor is barred since 2026-09-20.)
+  #   env:   PANEL_TIMEOUT (default 300), PANEL_MEMBERS (default "agy codex grok")
+  #   (2026-11-20: owner brought Antigravity back, on Gemini 4 Neon; it was out from
+  #   2026-10-22. Cursor is barred since 2026-09-20.)
   #
   # Verified 2026-08-08 on: claude 2.1.226, codex-cli 0.147.0, agy 1.1.11,
   # cursor-agent 2026.08.04. Every flag below was arrived at by hitting the failure.
@@ -42,7 +43,7 @@ cmd_run() {
   PROMPT_FILE="${1:?usage: panel.sh <prompt-file> [outdir]}"
   OUT="${2:-$(mktemp -d -t panel-XXXX)}"; mkdir -p "$OUT"
   TIMEOUT="${PANEL_TIMEOUT:-300}"
-  MEMBERS="${PANEL_MEMBERS:-codex grok}"
+  MEMBERS="${PANEL_MEMBERS:-agy codex grok}"
 
   # MODEL SELECTION. Each CLI defaults to its own house architecture — codex to
   # OpenAI, agy to Gemini, cursor to Composer — so the default panel already gives
