@@ -4,7 +4,7 @@ description: Build, extend or repair a native Linux GTK trainer for a single-pla
 ---
 # Game trainer
 
-Six trainers live in `~/Games`. Each re-derived the same pattern, so start here. Single-player only: read `plugins/universal-modder/skills/mod-any-game/references/safety.md` first. Refuse online play, active anti-cheat, and multiplayer sessions, and encode that refusal as a runtime gate, not a promise.
+Six trainers live in `~/Games`. Each re-derived the same pattern, so start here. `references/trainers.md` has a card per trainer, a practice matrix, and the launch and placement recipes. Single-player only: read `plugins/universal-modder/skills/mod-any-game/references/safety.md` first. Refuse online play, active anti-cheat, and multiplayer sessions, and encode that refusal as a runtime gate, not a promise.
 
 ## Start
 
@@ -66,7 +66,7 @@ Slow saves or other bursts of parallel managed work under Wine can come from CPU
 
 ## Monitor placement
 
-Games open on the middle monitor unless the owner chose another. Read `~/Games/trainer_common/game_monitor.py`, which is backed by `~/.config/game-trainers/monitor.json`, and put the choice in the trainer menu. Wine opens on the desktop primary, and it undoes moves for the first few seconds. Set `_NET_WM_WINDOW_OPACITY` to 0, move with `xplace.py`, wait for each move to settle, and restore opacity once the window holds still. Resending moves without waiting makes the window jump between monitors. Keep a launch button in the trainer.
+Games open on the middle monitor unless the owner chose another. Read `~/Games/trainer_common/game_monitor.py`, which is backed by `~/.config/game-trainers/monitor.json`, and put the choice in the trainer menu. Wine opens on the desktop primary, and it undoes moves for the first few seconds. Set `_NET_WM_WINDOW_OPACITY` to 0, move with `xplace.py`, wait for each move to settle, and restore opacity once the window holds still. Resending moves without waiting makes the window jump between monitors. Keep a launch button in the trainer, and have it attach by itself after the launch (recipe in `references/trainers.md`). Check `wayland: true` in `bottle.yml` first: X11 tools cannot see a Wine Wayland window, and GNOME refuses `Shell.Eval`.
 
 ## Install
 
