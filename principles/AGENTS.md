@@ -38,6 +38,7 @@ Use the `diagnostic-loop` skill before trusting a reading, above all a null.
 - Verify the treatment was applied by reading it back off the running system, not by the flag you passed.
 - Identify processes by executable, never by command line.
 - Never use a code edit as a probe: localize, then change. Revert a change that does not kill the symptom unless it stands on its own evidence.
+- After a fix that failed, or a result you did not predict, bank the pair: `wnote <slug> --tried "what" --because "why" --expected "predicted" --got "observed"`. Recall prints these lines back; read them before repeating a fix.
 - Set a stop rule first; after N failed rounds change approach. Say up front if the loop will occupy the owner's screen, keyboard or machine.
 - Reject noise by repeated direction, not margin size, and compare arms measured under the same conditions. Thin evidence means measure again, not ask.
 - Re-read your own output; do not re-poll the same reviewers. Repeat external passes found nothing new, while self re-reading found real defects.
