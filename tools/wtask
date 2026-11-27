@@ -56,9 +56,38 @@ def owner_host() -> str:
     return "venge"
 
 
+# The owner host stamps every appended vault line with the CLI that wrote it
+# (weft scripts/weft/wwriter.py). Over ssh that host sees only sshd, so a leaf's
+# line read `remote`. The leaf names itself here and sends `--by <cli>@<host>`.
+# NOTE: this table mirrors KNOWN in wwriter.py; that file is the source. A CLI
+# missing here is stamped `unknown@<host>`, which is still more than `remote`.
+WRITERS = (("/.local/share/claude/", "claude-code"), ("/.codex/", "codex"),
+           ("/.grok/", "grok"), ("/.local/bin/agy", "agy"))
+
+
+def leaf_writer() -> str:
+    import socket
+    name = re.sub(r"[^A-Za-z0-9._/-]+", "", os.environ.get("WEFT_WRITER", ""))[:40]
+    pid = os.getppid()
+    for _ in range(40):
+        if name or pid <= 1:
+            break
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        name = next((n for needle, n in WRITERS if needle in exe), "")
+    host = re.sub(r"[^A-Za-z0-9.-]+", "", socket.gethostname().split(".")[0])[:30]
+    return f"{name or 'unknown'}@{host or 'leaf'}"
+
+
 def main(argv: list[str]) -> int:
     if LOCAL.is_file():
         os.execv(str(LOCAL), [str(LOCAL), *argv])
+    if NAME == "wnote" and "--by" not in argv:
+        argv = ["--by", leaf_writer(), *argv]
 
     host = owner_host()
     if not ALIAS.fullmatch(host):
