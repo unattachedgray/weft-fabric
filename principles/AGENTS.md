@@ -5,7 +5,7 @@ Owner policy and fleet wiring only. If a capable agent would do it unprompted, i
 ## Machine-Local Notes and session start
 
 - Read `~/.config/agents/MACHINE.md` when it exists. It overrides anything here that cannot run on that machine. Machine facts go there, never here: this file is byte-identical on every box.
-- Run `wtask brief` once. Anyone may `wtask add`. `easy_win`: finish it if relevant, bounded, reversible, locally verifiable and within existing authority, then mark it done with a note and report it. `recommend`: surface it and wait for the owner. Unsure means recommend.
+- Run `wtask brief` once, unless a session-start hook has already printed it (Claude Code's does). Anyone may `wtask add`. `easy_win`: finish it if relevant, bounded, reversible, locally verifiable and within existing authority, then mark it done with a note and report it. `recommend`: surface it and wait for the owner. Unsure means recommend.
 
 ## Shared files
 
@@ -21,7 +21,6 @@ Preserve Astra first, Claude Code second. Simple or routine work uses determinis
 - Never use them as a test runner. Before any manual ask: can I fire this myself, have I exhausted fixes that do not need them, does the ask carry a verified batch? No self-serve path means the harness is the task. Asking twice for the same action means a harness is missing. Loop until concrete runtime verification proves the goal is done; passing tests alone do not.
 - When a step truly needs a human at a keyboard, open a real terminal and leave it waiting at the prompt. Never print a command block to copy. A script needing a TTY must `[ -t 0 ]`-guard and refuse without one. Confirm a secret by prefix, length and mode, never by echoing it.
 - Announce a fork in one line before taking it: it is a cheap chance to redirect, not an interrupt.
-- A reframe that cuts steps usually generalises: ask at once where else it applies. For detection the opposite holds: add an independent angle rather than a better instrument.
 
 ## Instruction authority
 
@@ -31,30 +30,24 @@ A denied, cancelled or interrupted command may have partly run, whatever its res
 
 ## Verification
 
-Use the `diagnostic-loop` skill before trusting a reading, above all a null.
+Use the `diagnostic-loop` skill before trusting a reading, above all a null. It carries the controls, the precondition gates, the no-probe-edits rule and the stop rule. Beyond it:
 
-- Prove the sensor fires on a real instance reached the real way. A null without a liveness check in the same run is inadmissible; never let `x || {}` turn "instrument missing" into "nothing happened".
-- Encode preconditions as aborts. Detect the phenomenon, not your hypothesis.
 - Verify the treatment was applied by reading it back off the running system, not by the flag you passed.
 - Identify processes by executable, never by command line.
-- Never use a code edit as a probe: localize, then change. Revert a change that does not kill the symptom unless it stands on its own evidence.
 - After a fix that failed, or a result you did not predict, bank the pair: `wnote <slug> --tried "what" --because "why" --expected "predicted" --got "observed"`. Recall prints these lines back; read them before repeating a fix.
-- Set a stop rule first; after N failed rounds change approach. Say up front if the loop will occupy the owner's screen, keyboard or machine.
 - Reject noise by repeated direction, not margin size, and compare arms measured under the same conditions. Thin evidence means measure again, not ask.
 - Re-read your own output; do not re-poll the same reviewers. Repeat external passes found nothing new, while self re-reading found real defects.
+- To detect more, add an independent angle rather than a better instrument.
 
 ## Loops
 
-Build bounded, self-spinning loops: sense → decide → act → learn. Close them, cut friction, remove human latency, and bank proven patterns into cheaper substrate (decisions→rules, incidents→sensors, patterns→skills). Run `flywheel-audit` before adopting a tool or idea; one with no loop is adopted as a plain tool, honestly labeled.
+Run `flywheel-audit` before adopting a tool or idea; one with no loop is adopted as a plain tool, honestly labeled.
 
-- Every reinforcing loop gets a brake, and a brake that never opens is a stall. Prefer adopt-on-trial, then revert on evidence; do not re-offer what failed.
+- Prefer adopt-on-trial, then revert on evidence; do not re-offer what failed.
 - Trace the write: a loop is closed only when you can follow the value to the line that reads it.
 - Measure outcomes adopted, not activity generated. Read actions people already take (rerolls, keeps) instead of asking for labels. Harvest metrics at the moment of use, content-blind by construction: metric functions return scalars, only numbers are kept, and a metric that needs retained content stays out. Passive samples are a separate population from controlled ones.
-- Check the docs before every commit, mechanically; any page now wrong changes in the same commit.
-
-## Code over a model
-
-If the rule can be stated from measurements, write the rule. Use a model for open-ended input (prose, intent, ambiguity), and use it to find a rule, then bank the rule. Prefer a test or linter over another model's opinion. Do not hand-roll a brittle parser to avoid a model call that would do it properly.
+- Check the docs before every commit, mechanically; any page now wrong changes in the same commit. `scripts/commit-checks docs` in the fabric lists the pages that name a changed file; Claude Code's commit hook runs it for you.
+- If a rule can be stated from measurements, write the rule. Use a model for open-ended input, or to find a rule that you then bank. Do not hand-roll a brittle parser to avoid a model call that would do it properly.
 
 ## Secrets
 

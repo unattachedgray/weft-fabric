@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Wire the fabric's Claude Code hooks into ~/.claude/settings.json.
+
+The hooks live once in this repo under hooks/claude/ and settings.json points
+at them by absolute path, so an edit to a hook reaches every machine on its
+next sync with no copy. (A plugin would ship a copy pinned to a commit.)
+
+  PreToolUse / Bash   hooks/claude/guard-bash      desktop capture, sudo, commit checks
+  SessionStart        hooks/claude/session-brief   wtask brief
+
+Every hook entry whose command points into this repo's hooks/claude/ is ours:
+entries that are no longer wanted are removed, wanted ones are added, and every
+other hook in the file is left exactly as it was. Check never writes.
+
+  scripts/claude-wire-hooks --check   # exit 1 when drifted
+  scripts/claude-wire-hooks           # apply
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+OURS = str(REPO / "hooks" / "claude") + "/"
+WANTED = {
+    "PreToolUse": [{"matcher": "Bash", "script": "guard-bash", "timeout": 30}],
+    "SessionStart": [{"script": "session-brief", "timeout": 20}],
+}
+
+
+def wanted_group(spec: dict) -> dict:
+    group: dict = {}
+    if "matcher" in spec:
+        group["matcher"] = spec["matcher"]
+    group["hooks"] = [{"type": "command", "command": OURS + spec["script"], "timeout": spec["timeout"]}]
+    return group
+
+
+def is_ours(hook: object) -> bool:
+    return isinstance(hook, dict) and str(hook.get("command", "")).startswith(OURS)
+
+
+def desired(hooks: dict) -> dict:
+    out: dict = {}
+    for event in list(hooks) + [e for e in WANTED if e not in hooks]:
+        groups = []
+        for group in hooks.get(event, []):
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                groups.append(group)
+                continue
+            kept = [h for h in group["hooks"] if not is_ours(h)]
+            if kept:
+                groups.append({**group, "hooks": kept})
+        groups += [wanted_group(spec) for spec in WANTED.get(event, [])]
+        if groups:
+            out[event] = groups
+    return out
+
+
+def main() -> int:
+    check = sys.argv[1:] == ["--check"]
+    if sys.argv[1:] not in ([], ["--check"]):
+        print("usage: claude-wire-hooks [--check]", file=sys.stderr)
+        return 2
+    settings = Path(os.environ["HOME"]) / ".claude" / "settings.json"
+    try:
+        data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        # Never rewrite a file we could not read: that would erase the owner's settings.
+        print(f"refusing: cannot parse {settings}: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        print(f"refusing: {settings} or its hooks key is not a JSON object", file=sys.stderr)
+        return 2
+    for spec in (s for specs in WANTED.values() for s in specs):
+        script = Path(OURS + spec["script"])
+        if not (script.is_file() and os.access(script, os.X_OK)):
+            print(f"refusing: {script} is missing or not executable", file=sys.stderr)
+            return 2
+
+    current = data.get("hooks", {})
+    target = desired(copy.deepcopy(current))
+    if target == current:
+        return 0
+    if check:
+        print(f"Claude hooks in {settings} differ from hooks/claude/", file=sys.stderr)
+        return 1
+
+    data["hooks"] = target
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=settings.parent, prefix=".settings.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        if settings.exists():
+            os.chmod(tmp, settings.stat().st_mode & 0o7777)
+        os.replace(tmp, settings)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    print("changed: wired hooks/claude/ (guard-bash, session-brief) into settings.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

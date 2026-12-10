@@ -50,7 +50,10 @@ cli-targets.json              every CLI's paths, as DATA
 tools/                        wsecret, wtask, wmachine, wfleet, updateall, hw-recorder, core-verify
 scripts/agentsync             the convergence command
 scripts/install-cursor-rule.sh   Cursor's per-project wiring (agentsync runs it)
-hooks/pre-commit              SKILL.md validation (agentsync arms it)
+hooks/pre-commit              secret scan, TTY-guard lint, SKILL.md validation (agentsync arms it)
+hooks/claude/                 Claude Code hooks: guard-bash (desktop capture, sudo, commit checks), session-brief
+scripts/commit-checks         the checks both hooks call: secrets, tty, docs
+scripts/claude-wire-hooks     points ~/.claude/settings.json at hooks/claude/ (agentsync runs it)
 install.sh                    one-command bootstrap for a brand-new machine
 ```
 
@@ -113,7 +116,9 @@ Each run, in order:
 1. **pull** `--ff-only`. **Refuses if the clone is dirty** — a machine mid-edit
    is never clobbered. This is a brake, not a bug (see Troubleshooting).
 2. **arm the commit hook** — sets `core.hooksPath=hooks` *and* fixes the
-   executable bit.
+   executable bit. The hook blocks a commit that adds a credential-like value
+   or a shell script that prompts on stdin with no `[ -t 0 ]` guard, then
+   validates any staged `SKILL.md`.
 3. **ensure `MACHINE.md` exists** — writes a stub from detected facts if absent.
 4. **for each CLI in `cli-targets.json` that is detected**: link its instruction
    file, link every eligible portable/plugin skill, run structured adapters.

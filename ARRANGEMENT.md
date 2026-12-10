@@ -317,6 +317,29 @@ drifts from the other.
 `~/.claude/output-styles/`. *Selecting* one stays machine-local: `/output-style`,
 stored as `outputStyle` in `~/.claude/settings.json`. Available is not active.
 
+### Guard hooks are Claude-only, so the prose rules stay (2026-12-10)
+
+Four rules in `principles/AGENTS.md` also run as code for Claude Code. The
+hooks live in `hooks/claude/` and `scripts/claude-wire-hooks` (a `post` adapter
+in `cli-targets.json`) points `~/.claude/settings.json` at them by absolute
+path, so there is no copy to go stale. Every other hook in that file is left
+alone.
+
+| Rule | Check |
+|---|---|
+| Desktop capture needs the owner's confirmation every time | `guard-bash` returns `ask` for capture tools and portal/compositor capture calls |
+| `sudo` cannot prompt in an agent shell | `guard-bash` denies it when `sudo -n true` fails and names the sudo skills |
+| No credential in Git | `guard-bash` runs `scripts/commit-checks secrets` before any `git commit`, in any repo |
+| Check the docs before every commit | `guard-bash` runs `scripts/commit-checks docs` and hands the model the pages that name a changed file |
+| Run `wtask brief` once | `session-brief` runs it at session start |
+
+Codex, Gemini, Cursor, dsh and Pi have no such hook. **Do not delete the prose
+rule because the hook exists**: for those CLIs the sentence is the only
+implementation. The hook is also pattern-based: a capture route it does not
+know (a new tool, a script that wraps one) passes, and the prose rule still
+binds. This repo's own `hooks/pre-commit` runs the secret scan and the TTY lint
+for every CLI and for people.
+
 ### The tunnel is the load-bearing one
 
 `firefox-control` drives the user's **live, authenticated Firefox tab** through

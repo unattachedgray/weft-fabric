@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Keep ~/.claude/skills cross-CLI valid (Claude Code / Codex / Gemini-agy / …).
-# On commit: auto-fix simple SKILL.md format problems (missing frontmatter,
-# non-slug name, over-long description) and re-stage them; reject ONLY what it
-# can't auto-fix (e.g. an empty file).
+# Commit checks for this repo, whichever CLI or person commits.
 #
-# Activate once per clone:  git config core.hooksPath hooks
+# 1. No credential-like value in an added line        (scripts/commit-checks secrets)
+# 2. A shell script that prompts on stdin has a TTY guard  (scripts/commit-checks tty)
+# 3. Keep ~/.claude/skills cross-CLI valid: auto-fix simple SKILL.md format
+#    problems (missing frontmatter, non-slug name, over-long description),
+#    re-stage them, and reject ONLY what cannot be auto-fixed (e.g. an empty file).
+#
+# Activate once per clone:  git config core.hooksPath hooks   (agentsync does it)
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
+
+"$root/scripts/commit-checks" secrets || { echo "✗ commit blocked: see the credential-like lines above." >&2; exit 1; }
+"$root/scripts/commit-checks" tty || { echo "✗ commit blocked: see the unguarded prompt above." >&2; exit 1; }
+
 mapfile -t files < <(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)SKILL\.md$' || true)
 [ "${#files[@]}" -eq 0 ] && exit 0
 

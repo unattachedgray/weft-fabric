@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Mechanical commit checks for the repo in the current directory.
+
+These replace prose rules in principles/AGENTS.md with something that runs:
+
+  commit-checks secrets [--worktree]   exit 1 when an added line looks like a credential
+  commit-checks tty                    exit 1 when a staged shell script prompts on stdin
+                                       with no `[ -t 0 ]` guard
+  commit-checks docs [--worktree]      exit 0 always; lists docs that name a changed file
+                                       and are not part of the commit
+
+Default scope is the staged diff. `--worktree` covers what `git add ... && git
+commit` or `git commit -a` would take: the diff against HEAD plus untracked files.
+
+A hit prints file, line, kind and length. It never prints the value.
+A line carrying `secret-scan: allow` is skipped (test fixtures, documented examples).
+
+Callers: hooks/pre-commit (this repo, any CLI) and hooks/claude/guard-bash
+(any repo, Claude Code only).
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ALLOW = "secret-scan: allow"
+MAX_FILE = 512 * 1024
+
+SECRET_PATTERNS = [
+    ("anthropic key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
+    ("api key (sk-)", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}")),
+    ("github token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})")),
+    ("aws access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google api key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("tailscale key", re.compile(r"\btskey-[a-z]+-[A-Za-z0-9-]{16,}")),
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+]
+ASSIGNMENT = re.compile(
+    r"(?i)\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY)[A-Z0-9_]*[\"']?\s*[:=]\s*[\"']?"
+    r"([A-Za-z0-9+_\-]{24,})"
+)
+HEX = re.compile(r"[0-9a-f]+\Z")
+PROMPT_READ = re.compile(r"\bread\s+(?:-\w+\s+(?:(?!-)\S+\s+)?)*?-[A-Za-z]*[ps][A-Za-z]*\b")
+TTY_GUARD = re.compile(r"(?:\[\[?\s*!?\s*-t\s+0\b|\btest\s+!?\s*-t\s+0\b|\btty\s+-s\b)")
+GENERIC_NAMES = {
+    "readme.md", "index.js", "index.ts", "index.html", "main.py", "main.rs", "main.go",
+    "__init__.py", "setup.py", "package.json", "makefile", "config.json", "settings.json",
+    "utils.py", "test.py", "mod.rs", "lib.rs", ".gitignore",
+}
+
+
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+
+
+def has_head() -> bool:
+    return git("rev-parse", "--verify", "-q", "HEAD").returncode == 0
+
+
+def diff_args(worktree: bool) -> list[str]:
+    return ["diff", "HEAD"] if worktree and has_head() else ["diff", "--cached"]
+
+
+def untracked() -> list[str]:
+    out = git("ls-files", "--others", "--exclude-standard").stdout
+    return [p for p in out.splitlines() if p]
+
+
+def changed_files(worktree: bool) -> list[str]:
+    out = git(*diff_args(worktree), "--name-only", "--diff-filter=ACMR").stdout
+    files = [p for p in out.splitlines() if p]
+    if worktree:
+        files += untracked()
+    return files
+
+
+def added_lines(worktree: bool):
+    """Yield (path, line number, text) for every line the commit would add."""
+    path, lineno = None, 0
+    for line in git(*diff_args(worktree), "-U0", "--no-color").stdout.splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -\S+ \+(\d+)", line)
+            lineno = int(m.group(1)) if m else 0
+        elif line.startswith("+") and path:
+            yield path, lineno, line[1:]
+            lineno += 1
+    if worktree:
+        for p in untracked():
+            f = Path(p)
+            try:
+                if f.is_symlink() or not f.is_file() or f.stat().st_size > MAX_FILE:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for n, text_line in enumerate(text.splitlines(), 1):
+                yield p, n, text_line
+
+
+def looks_random(value: str) -> bool:
+    has_digit = any(c.isdigit() for c in value)
+    has_lower = any(c.islower() for c in value)
+    has_upper = any(c.isupper() for c in value)
+    if not has_digit:
+        return False
+    return (has_lower and has_upper) or bool(HEX.match(value))
+
+
+def scan_line(text: str) -> list[tuple[str, int]]:
+    if ALLOW in text:
+        return []
+    hits = [(kind, len(m.group(0))) for kind, rx in SECRET_PATTERNS for m in rx.finditer(text)]
+    if not hits:
+        for m in ASSIGNMENT.finditer(text):
+            if looks_random(m.group(1)):
+                hits.append(("credential-like assignment", len(m.group(1))))
+    return hits
+
+
+def cmd_secrets(worktree: bool) -> int:
+    found = 0
+    for path, lineno, text in added_lines(worktree):
+        for kind, length in scan_line(text):
+            print(f"{path}:{lineno}: {kind} ({length} chars)")
+            found += 1
+    if found:
+        print(
+            f"{found} credential-like value(s) in this commit. Register them with wsecret and "
+            f"inject with `wsecret run`; mark a deliberate fixture with `{ALLOW}`.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def is_shell(path: str, text: str) -> bool:
+    if path.endswith((".sh", ".bash")):
+        return True
+    first = text.split("\n", 1)[0]
+    return first.startswith("#!") and re.search(r"\b(?:ba|da|z)?sh\b", first) is not None
+
+
+def cmd_tty() -> int:
+    bad = 0
+    for path in changed_files(False):
+        r = git("show", f":{path}")
+        if r.returncode != 0 or "\0" in r.stdout or not is_shell(path, r.stdout):
+            continue
+        if TTY_GUARD.search(r.stdout):
+            continue
+        for n, line in enumerate(r.stdout.splitlines(), 1):
+            code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+            if "<" in code or not PROMPT_READ.search(code):
+                continue
+            print(f"{path}:{n}: prompts on stdin with no `[ -t 0 ]` guard")
+            bad += 1
+            break
+    if bad:
+        print("A script that needs a TTY must test `[ -t 0 ]` and refuse without one.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_docs(worktree: bool) -> int:
+    files = changed_files(worktree)
+    in_commit = set(files)
+    seen: set[tuple[str, str]] = set()
+    for path in [p for p in files if not p.lower().endswith(".md")][:40]:
+        base = path.rsplit("/", 1)[-1]
+        needles = [path]
+        if len(base) >= 5 and base.lower() not in GENERIC_NAMES:
+            needles.append(base)
+        for needle in needles:
+            r = git("grep", "-l", "-F", "-w", "-e", needle, "--", "*.md")
+            for doc in r.stdout.splitlines():
+                if doc and doc not in in_commit and not any(d == doc for d, _ in seen):
+                    seen.add((doc, path))
+    for doc, path in sorted(seen)[:15]:
+        print(f"{doc} names {path}")
+    if len(seen) > 15:
+        print(f"... and {len(seen) - 15} more")
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    worktree = "--worktree" in args
+    args = [a for a in args if a != "--worktree"]
+    if git("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+        print("commit-checks: not inside a git work tree", file=sys.stderr)
+        return 2
+    if args == ["secrets"]:
+        return cmd_secrets(worktree)
+    if args == ["tty"] and not worktree:
+        return cmd_tty()
+    if args == ["docs"]:
+        return cmd_docs(worktree)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
