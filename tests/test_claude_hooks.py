@@ -231,5 +231,54 @@ class WireHooksTests(unittest.TestCase):
             self.assertEqual(settings.read_text(), "{ not json")
 
 
+class LocalModelGuardTests(unittest.TestCase):
+    CHECKER = ROOT / "scripts" / "guard-bash-check"
+    HERMES_GUARD = ROOT / "hooks" / "hermes" / "guard-bash"
+
+    def test_raw_and_hermes_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin(Path(tmp), "sudo", "exit 1")
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+
+            raw_ask = subprocess.run(
+                [str(self.CHECKER), "--format", "raw", "--command", "grim /tmp/x.png"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(raw_ask.returncode, 0, raw_ask.stderr)
+            self.assertEqual(json.loads(raw_ask.stdout)["decision"], "ask")
+
+            hermes_deny = subprocess.run(
+                [str(self.HERMES_GUARD)],
+                input=json.dumps({"tool_name": "terminal", "tool_input": {"command": "sudo apt update"}, "cwd": "/tmp"}),
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(hermes_deny.returncode, 0, hermes_deny.stderr)
+            self.assertEqual(json.loads(hermes_deny.stdout)["action"], "block")
+
+            hermes_ask = subprocess.run(
+                [str(self.HERMES_GUARD)],
+                input=json.dumps({"tool_name": "terminal", "tool_input": {"command": "grim /tmp/x.png"}, "cwd": "/tmp"}),
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(hermes_ask.returncode, 0, hermes_ask.stderr)
+            out = json.loads(hermes_ask.stdout)
+            self.assertEqual(out["action"], "approve")
+            self.assertEqual(out["rule_key"], "desktop-capture")
+
+            hermes_other = subprocess.run(
+                [str(self.HERMES_GUARD)],
+                input=json.dumps({"tool_name": "read_file", "tool_input": {"command": "grim /tmp/x.png"}, "cwd": "/tmp"}),
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual((hermes_other.returncode, hermes_other.stdout), (0, ""))
+
+    def test_cli_targets_instructions_source_is_valid(self):
+        manifest = json.loads((ROOT / "cli-targets.json").read_text(encoding="utf-8"))
+        by_name = {c["name"]: c for c in manifest["clis"]}
+        self.assertEqual(by_name["dsh"].get("instructions_source"), "principles/AGENTS.local-model.md")
+        self.assertEqual(by_name["hermes"].get("instructions_source"), "principles/AGENTS.local-model.md")
+        self.assertTrue((ROOT / "principles" / "AGENTS.local-model.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

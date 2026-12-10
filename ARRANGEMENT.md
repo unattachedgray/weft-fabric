@@ -43,20 +43,25 @@ Remote: `github.com/unattachedgray/weft-fabric`
 ~/dev/weft-fabric/
 ├── plugins/<plugin>/skills/<name>/SKILL.md     the skills
 ├── plugins/<plugin>/skills/<name>/output-styles/*.md   Claude-only output styles
-├── principles/AGENTS.md                        the shared operating principles
+├── principles/AGENTS.md                        shared operating principles (frontier CLIs)
+├── principles/AGENTS.local-model.md            strict imperative profile (local-model harnesses)
 └── principles/skills/<name>/SKILL.md           portable skills for every CLI
 
 ~/.claude/skills/<name>   ─┐
 ~/.codex/skills/<name>    ─┼─► symlinks into the above. NEVER copies.
 ~/.gemini/config/skills/  ─┘
 
-~/.codex/AGENTS.md  ~/.gemini/AGENTS.md  ~/AGENTS.md  ~/.dsh/AGENTS.md
-                          └─► all symlinks to principles/AGENTS.md (one inode).
+~/.codex/AGENTS.md  ~/.gemini/AGENTS.md  ~/AGENTS.md
+                          └─► symlinks to principles/AGENTS.md (frontier CLIs).
                               Claude Code is the exception: ~/.claude/CLAUDE.md
                               is a real file that @imports it. Claude ≥2.1.277 also
                               loads AGENTS.md from ancestor dirs, so its `post`
                               adapter lists ~/AGENTS.md in claudeMdExcludes —
-                              only while that is still the shared symlink.
+                              only while that is still a shared principles symlink.
+
+~/.dsh/AGENTS.md  ~/AI/harnesses/homes/hermes/SOUL.md
+                          └─► symlinks to principles/AGENTS.local-model.md
+                              via `instructions_source` in cli-targets.json.
 
 ~/.config/agents/MACHINE.md   per-machine, NOT in this repo, NOT synced, no symlink.
                           └─► the other half of the pair: what is true on THIS box
@@ -64,6 +69,8 @@ Remote: `github.com/unattachedgray/weft-fabric`
                               tells every CLI to read it at session start, which is
                               how Codex/Gemini/Cursor reach it — they cannot @import.
                               Claude Code @imports it from ~/.claude/CLAUDE.md.
+~/.config/agents/MACHINE.local.md  optional compact (~1 KB) local-model facts card
+                              referenced by principles/AGENTS.local-model.md and Pete.
 ```
 
 ### Convergence: one command, run constantly
@@ -281,11 +288,16 @@ If this library should reach Cursor, do it through a per-project `AGENTS.md`
 rather than by writing into that directory. Ask the owner first; it is not
 wired today and that may be deliberate.
 
-### DeepSeek Harness (`dsh`) is the fifth reader (2026-08-16)
+### DeepSeek Harness (`dsh`) and Hermes (local-model profile)
 
-`~/.dsh/AGENTS.md` is a symlink to `principles/AGENTS.md`, so `dsh` loads the
-shared principles exactly as Codex and Antigravity do. The filename is fixed;
-`$DSH_HOME` moves the directory.
+`~/.dsh/AGENTS.md` and `~/AI/harnesses/homes/hermes/SOUL.md` symlink to
+`principles/AGENTS.local-model.md` via the `instructions_source` field in
+`cli-targets.json`. Local 20B–35B models benefit from explicit imperative
+checklists (coding discipline, inline verification, 3-attempt stop rule) rather
+than the frontier "less is more" aphorisms. For `dsh`, the filename is fixed;
+`$DSH_HOME` moves the directory. For Pi/Pete, Pete's `lib/operating.mjs` carries
+the dynamic tool-scoped local-model checklist and strips the duplicate ancestor
+`~/AGENTS.md` block on `before_agent_start`.
 
 Its skill roots, in the order it scans them, are `<projectRoot>/.dsh/skills`,
 `<projectRoot>/.agents/skills`, the configured `customSkillDirs`, `~/.dsh/skills`
@@ -317,28 +329,37 @@ drifts from the other.
 `~/.claude/output-styles/`. *Selecting* one stays machine-local: `/output-style`,
 stored as `outputStyle` in `~/.claude/settings.json`. Available is not active.
 
-### Guard hooks are Claude-only, so the prose rules stay (2026-12-10)
+### Guard hooks share one checker, and the prose rules stay (2026-12-10)
 
-Four rules in `principles/AGENTS.md` also run as code for Claude Code. The
-hooks live in `hooks/claude/` and `scripts/claude-wire-hooks` (a `post` adapter
-in `cli-targets.json`) points `~/.claude/settings.json` at them by absolute
-path, so there is no copy to go stale. Every other hook in that file is left
-alone.
+The enforceable bash rules in `principles/AGENTS.md` (and `AGENTS.local-model.md`)
+run through one CLI-neutral checker, `scripts/guard-bash-check` (calling
+`scripts/commit-checks` for `secrets` and `docs`), with thin harness adapters:
+
+- **Claude Code:** `hooks/claude/guard-bash` (`--format claude`) and
+  `hooks/claude/session-brief`, wired into `~/.claude/settings.json` by
+  `scripts/claude-wire-hooks` (a `post` adapter in `cli-targets.json`).
+- **Pete (Pi):** `~/dev/pete/lib/bash_guard.mjs` invoked from `pete.ts`'s
+  `tool_call` handler (`--format raw`).
+- **DeepSeek Harness (`dsh`):** `hooks/dsh/guard-bash.mjs` Cordis plugin
+  (`tools/pre-execute` + `tools/post-execute`), mounted via `~/.dsh/cordis.patch.yml`.
+- **Hermes Agent:** `hooks/hermes/guard-bash` (`--format hermes`), wired under
+  `hooks.pre_tool_call` in `~/AI/harnesses/homes/hermes/config.yaml`.
+- **OpenCode:** standalone `~/.config/opencode/plugins/guard-bash.js` (no Fabric
+  path dependency, shared with `opencode-connected`).
 
 | Rule | Check |
 |---|---|
-| Desktop capture needs the owner's confirmation every time | `guard-bash` returns `ask` for capture tools and portal/compositor capture calls |
-| `sudo` cannot prompt in an agent shell | `guard-bash` denies it when `sudo -n true` fails and names the sudo skills |
-| No credential in Git | `guard-bash` runs `scripts/commit-checks secrets` before any `git commit`, in any repo |
-| Check the docs before every commit | `guard-bash` runs `scripts/commit-checks docs` and hands the model the pages that name a changed file |
-| Run `wtask brief` once | `session-brief` runs it at session start |
+| Desktop capture needs the owner's confirmation every time | `guard-bash-check` returns `ask` for capture tools and portal/compositor capture calls |
+| `sudo` cannot prompt in an agent shell | `guard-bash-check` denies it when `sudo -n true` fails and names the sudo skills |
+| No credential in Git | `guard-bash-check` runs `scripts/commit-checks secrets` before any `git commit`, in any repo |
+| Check the docs before every commit | `guard-bash-check` runs `scripts/commit-checks docs` and hands the model the pages that name a changed file |
+| Run `wtask brief` once | `hooks/claude/session-brief` runs it at Claude Code session start |
 
-Codex, Gemini, Cursor, dsh and Pi have no such hook. **Do not delete the prose
+Codex, Gemini and Cursor have no pre-tool hook. **Do not delete the prose
 rule because the hook exists**: for those CLIs the sentence is the only
-implementation. The hook is also pattern-based: a capture route it does not
-know (a new tool, a script that wraps one) passes, and the prose rule still
-binds. This repo's own `hooks/pre-commit` runs the secret scan and the TTY lint
-for every CLI and for people.
+implementation, and pattern-based checks can always be bypassed by an unknown
+wrapper. This repo's own `hooks/pre-commit` runs the secret scan and the TTY
+lint for every CLI and for people.
 
 ### The tunnel is the load-bearing one
 

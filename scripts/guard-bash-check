@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""CLI-neutral pre-execution guard for shell/bash commands.
+
+Turns enforceable rules from principles/AGENTS.md (and AGENTS.local-model.md)
+into deterministic checks that run before a shell command executes, across
+Claude Code, Pete (Pi), DSH, OpenCode, and Hermes:
+
+  desktop capture   -> ask (requires fresh owner confirmation every time)
+  sudo              -> deny when sudo needs a password (no TTY in agent bash)
+  git commit        -> deny on credential-like added lines (commit-checks secrets)
+                       and emit stale-docs context (commit-checks docs)
+
+Input:
+  stdin JSON: {"command": "...", "cwd": "..."}
+              or {"tool_name": "...", "tool_input": {"command": "..."}, "cwd": "..."}
+  or CLI args: --command "..." [--cwd "..."]
+
+Output (--format):
+  raw    (default): {"decision": "deny"|"ask"|null, "reason": "...", "context": "..."}
+                    (empty stdout when nothing fires)
+  claude:           Claude Code PreToolUse hookSpecificOutput JSON
+  hermes:           Hermes pre_tool_call JSON ({"action": "block"|"approve", "message": ...})
+
+Unparseable input passes through untouched (exit 0, empty stdout): this is a
+guardrail, not the sole safety boundary.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+CHECKS = REPO / "scripts" / "commit-checks"
+
+# Where a command name can start: line start, after ; & | ( ` { or $( , after
+# then/do/else, past VAR=value prefixes and wrappers such as env or timeout 5.
+POS = (
+    r"(?:^|[;&|(`{\n]|\$\(|\b(?:then|do|else)\s)\s*"
+    r"(?:[A-Za-z_]\w*=\S*\s+)*"
+    r"(?:(?:env|exec|nohup|command|time)\s+|timeout\s+\S+\s+)*"
+)
+CAPTURE_TOOL = re.compile(
+    POS + r"(?:\S*/)?(gnome-screenshot|grim|spectacle|scrot|flameshot|maim|wayshot|xwd|wf-recorder)\b"
+)
+CAPTURE_IMPORT = re.compile(
+    POS + r"(?:\S*/)?import\s+(?:-window\b|(?:-\w+\s+\S+\s+)*\S+\.(?:png|jpe?g|bmp|webp|gif|tiff?|xwd)\b)"
+)
+CAPTURE_API = re.compile(
+    r"org\.freedesktop\.portal\.Screen(?:shot|Cast)|org\.kde\.KWin\.ScreenShot2"
+    r"|org\.gnome\.Shell\.Screen(?:shot|cast)|\bx11grab\b|\bkmsgrab\b"
+)
+API_CALLER = re.compile(r"\b(?:gdbus|busctl|qdbus\S*|dbus-send|python\S*|ffmpeg)\b")
+SUDO = re.compile(POS + r"sudo\s")
+GIT_COMMIT = re.compile(POS + r"git\s+((?:-[Cc]\s+\S+\s+)*)commit\b([^;&|\n]*)")
+CD = re.compile(r"(?:^|[;&|\n])\s*cd\s+(\S+)\s*(?:&&|;|\n)")
+ASSIGN = re.compile(r"(?:^|[;&\n])\s*([A-Za-z_]\w*)=([^\s;&]+)")
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)", re.S)
+
+
+def expand(path: str, cwd: str, local: dict[str, str] | None = None) -> Path:
+    path = path.strip("'\"")
+    for name, value in (local or {}).items():      # S=/tmp/x; cd $S/repo && git commit
+        path = re.sub(r"\$\{?" + name + r"\}?(?!\w)", lambda _m: value, path)
+    path = os.path.expandvars(os.path.expanduser(path))
+    return Path(path) if os.path.isabs(path) else Path(cwd) / path
+
+
+def commit_dir(command: str, match: re.Match, cwd: str) -> Path:
+    before = command[: match.start() + 1]
+    local = {m.group(1): m.group(2).strip("'\"") for m in ASSIGN.finditer(before)}
+    c_flag = re.search(r"-C\s+(\S+)", match.group(1))
+    here = Path(cwd)
+    for cd in CD.finditer(before):
+        here = expand(cd.group(1), str(here), local)
+    if c_flag:
+        return expand(c_flag.group(1), str(here), local)
+    return here
+
+
+def check_commit(command: str, match: re.Match, cwd: str) -> tuple[str, str]:
+    """Return (deny reason, context note)."""
+    where = commit_dir(command, match, cwd)
+    inside = subprocess.run(
+        ["git", "-C", str(where), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True
+    )
+    if inside.returncode != 0:
+        return "", (
+            f"guard-bash could not find the repository for this commit (looked in {where}), "
+            f"so no secret scan or docs check ran. Run {CHECKS} secrets and docs there yourself."
+        )
+    flags = match.group(2)
+    worktree = bool(
+        re.search(r"(?:^|\s)(?:-[A-Za-z]*a[A-Za-z]*|--all)(?:\s|$)", flags)
+        or re.search(POS + r"git\s+(?:-[Cc]\s+\S+\s+)*add\b", command[: match.start() + 1])
+    )
+    extra = ["--worktree"] if worktree else []
+    secrets = subprocess.run([str(CHECKS), "secrets", *extra], cwd=where, capture_output=True, text=True)
+    if secrets.returncode == 1:
+        return (
+            "Commit blocked: credential-like values in the change (values not shown).\n"
+            + secrets.stdout.strip()
+            + "\nRegister real ones with wsecret and inject with `wsecret run`. Mark a deliberate "
+            "fixture with `secret-scan: allow`. If a listed file is not part of this commit, stage "
+            "explicitly and run `git commit` as its own command."
+        ), ""
+    note = ""
+    if secrets.returncode != 0:
+        note = f"guard-bash: the secret scan did not run ({secrets.stderr.strip()[:200]}). "
+    docs = subprocess.run([str(CHECKS), "docs", *extra], cwd=where, capture_output=True, text=True)
+    if docs.returncode != 0:
+        note += f"guard-bash: the docs check did not run ({docs.stderr.strip()[:200]})."
+    elif docs.stdout.strip():
+        note += (
+            "Docs check: these pages name files this commit changes and are not in it. "
+            "Any page now wrong changes in the same commit.\n" + docs.stdout.strip()
+        )
+    return "", note
+
+
+def evaluate(command: str, cwd: str) -> dict[str, str]:
+    """Evaluate a shell command; return {} when clean, else decision/reason/context."""
+    bare = HEREDOC.sub("\n", command)
+
+    if SUDO.search(bare):
+        probe = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True)
+        if probe.returncode != 0:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "sudo needs a password on this machine and this shell has no TTY. Put the root work "
+                    "in a script and launch it in a real terminal with the sudo-skill or sudo-run skill "
+                    "(MACHINE.md says which one works here)."
+                ),
+            }
+
+    commit = GIT_COMMIT.search(bare)
+    context = ""
+    if commit:
+        reason, context = check_commit(bare, commit, cwd)
+        if reason:
+            return {"decision": "deny", "reason": reason}
+
+    if (
+        CAPTURE_TOOL.search(bare)
+        or CAPTURE_IMPORT.search(bare)
+        or (CAPTURE_API.search(bare) and API_CALLER.search(bare))
+    ):
+        result: dict[str, str] = {
+            "decision": "ask",
+            "reason": (
+                "This command can capture the owner's actual display. The owner confirms every desktop "
+                "capture, each time. (A virtual or private display is outside the rule: say so.)"
+            ),
+        }
+        if context:
+            result["context"] = context
+        return result
+
+    if context:
+        return {"context": context}
+    return {}
+
+
+def emit(result: dict[str, str], fmt: str) -> int:
+    if not result:
+        return 0
+    decision = result.get("decision")
+    reason = result.get("reason", "")
+    context = result.get("context", "")
+
+    if fmt == "claude":
+        out: dict[str, str] = {"hookEventName": "PreToolUse"}
+        if decision:
+            out["permissionDecision"] = decision
+            out["permissionDecisionReason"] = reason
+        if context:
+            out["additionalContext"] = context
+        print(json.dumps({"hookSpecificOutput": out}))
+        return 0
+
+    if fmt == "hermes":
+        if decision == "deny":
+            print(json.dumps({"action": "block", "message": reason}))
+        elif decision == "ask":
+            print(json.dumps({"action": "approve", "message": reason, "rule_key": "desktop-capture"}))
+        return 0
+
+    print(json.dumps(result))
+    return 0
+
+
+def read_input(args: argparse.Namespace) -> tuple[str | None, str]:
+    if args.command is not None:
+        return args.command, args.cwd or os.getcwd()
+    try:
+        data = json.load(sys.stdin)
+        if not isinstance(data, dict):
+            return None, os.getcwd()
+    except (ValueError, TypeError):
+        return None, os.getcwd()
+
+    if args.format == "hermes":
+        tool_name = data.get("tool_name")
+        if tool_name and tool_name not in ("terminal", "bash", "shell"):
+            return None, os.getcwd()
+
+    command = data.get("command")
+    if not isinstance(command, str):
+        tool_input = data.get("tool_input")
+        if isinstance(tool_input, dict):
+            command = tool_input.get("command")
+    if not isinstance(command, str):
+        return None, os.getcwd()
+
+    cwd = data.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = os.getcwd()
+    return command, cwd
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CLI-neutral pre-execution shell command guard.")
+    ap.add_argument("--format", choices=("raw", "claude", "hermes"), default="raw")
+    ap.add_argument("--command", help="Command string (otherwise read JSON from stdin)")
+    ap.add_argument("--cwd", help="Working directory for git commit checks")
+    args = ap.parse_args()
+
+    command, cwd = read_input(args)
+    if command is None:
+        return 0
+    return emit(evaluate(command, cwd), args.format)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

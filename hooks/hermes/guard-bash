@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Hermes Agent pre_tool_call shell hook for the terminal tool.
+
+Thin wrapper over scripts/guard-bash-check emitting Hermes's wire format:
+  deny -> {"action": "block", "message": ...}
+  ask  -> {"action": "approve", "message": ..., "rule_key": "desktop-capture"}
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+CHECKER = Path(__file__).resolve().parents[2] / "scripts" / "guard-bash-check"
+os.execv(str(CHECKER), [str(CHECKER), "--format", "hermes"])

@@ -42,18 +42,22 @@ later, optional step. A machine is fully useful without one.
 ### In this repo
 
 ```
-principles/AGENTS.md          shared operating principles — byte-identical everywhere
+principles/AGENTS.md          shared operating principles (frontier CLIs) — byte-identical everywhere
+principles/AGENTS.local-model.md  strict imperative principles for local-model harnesses (dsh, hermes)
 principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)
-cli-targets.json              every CLI's paths, as DATA
+cli-targets.json              every CLI's paths and optional instructions_source, as DATA
 tools/                        wsecret, wtask, wmachine, wfleet, updateall, hw-recorder, core-verify
 scripts/agentsync             the convergence command
 scripts/install-cursor-rule.sh   Cursor's per-project wiring (agentsync runs it)
-hooks/pre-commit              secret scan, TTY-guard lint, SKILL.md validation (agentsync arms it)
-hooks/claude/                 Claude Code hooks: guard-bash (desktop capture, sudo, commit checks), session-brief
+scripts/guard-bash-check      CLI-neutral pre-execution shell guard (desktop capture, sudo, commit checks)
 scripts/commit-checks         the checks both hooks call: secrets, tty, docs
 scripts/claude-wire-hooks     points ~/.claude/settings.json at hooks/claude/ (agentsync runs it)
+hooks/pre-commit              secret scan, TTY-guard lint, SKILL.md validation (agentsync arms it)
+hooks/claude/                 Claude Code hooks: guard-bash wrapper, session-brief
+hooks/dsh/                    DSH Cordis plugin: guard-bash.mjs (mounted from ~/.dsh/cordis.patch.yml)
+hooks/hermes/                 Hermes shell hook: guard-bash wrapper (wired in homes/hermes/config.yaml)
 install.sh                    one-command bootstrap for a brand-new machine
 ```
 

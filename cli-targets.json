@@ -7,9 +7,11 @@
     "",
     "detect:  ANY command exiting 0 means the CLI is present on this machine.",
     "         Undetected CLIs are skipped, not failed.",
-    "method:  'symlink' -> the path becomes a symlink to principles/AGENTS.md.",
+    "method:  'symlink' -> the path becomes a symlink to instructions_source (default principles/AGENTS.md).",
     "         'import'  -> the path is a real file that must contain @<abs-path>",
     "                     lines; agentsync adds them without touching other content.",
+    "instructions_source: optional repo-relative path overriding principles/AGENTS.md",
+    "         (e.g. principles/AGENTS.local-model.md for local-model harnesses).",
     "machine_local: true means this CLI ALSO needs ~/.config/agents/MACHINE.md.",
     "         Import-capable CLIs get it as a second @import. Symlink CLIs cannot",
     "         import, so they reach it via the pointer in principles/AGENTS.md.",
@@ -94,6 +96,7 @@
         "test -d $HOME/.dsh"
       ],
       "instructions": "$HOME/.dsh/AGENTS.md",
+      "instructions_source": "principles/AGENTS.local-model.md",
       "method": "symlink",
       "machine_local": true,
       "skills_dir": "$HOME/.dsh/skills",
@@ -109,6 +112,18 @@
       "skills_dir": "$HOME/AI/harnesses/homes/pi/skills",
       "plugin_skills": true,
       "note": "Pi walks ancestors for AGENTS.md and dedupes by path, not real path, so a second link in its agent directory would load the principles twice under $HOME. As with Cursor, projects outside $HOME get none of it."
+    },
+    {
+      "name": "hermes",
+      "detect": [
+        "test -d $HOME/AI/harnesses/homes/hermes"
+      ],
+      "instructions": "$HOME/AI/harnesses/homes/hermes/SOUL.md",
+      "instructions_source": "principles/AGENTS.local-model.md",
+      "method": "symlink",
+      "machine_local": true,
+      "skills_dir": null,
+      "note": "Hermes reads SOUL.md from HERMES_HOME as its global instruction slot; linking it to the local-model profile gives local/AMM sessions strict operating rules without touching Hermes's managed skills directory."
     }
   ]
 }

@@ -85,6 +85,12 @@ def validate_manifest(raw: object) -> list[dict]:
             raise ValueError(f"{name}.detect must be a non-empty string array")
         if cli.get("instructions") and cli.get("method") not in allowed_methods:
             raise ValueError(f"{name}.method must be symlink or import")
+        src = cli.get("instructions_source")
+        if src is not None:
+            if not isinstance(src, str) or not src or Path(src).is_absolute() or ".." in Path(src).parts:
+                raise ValueError(f"{name}.instructions_source must be a repo-relative path")
+            if not (REPO / src).is_file():
+                raise ValueError(f"{name}.instructions_source does not exist: {src}")
         for post in cli.get("post", []):
             if not isinstance(post, dict) or not all(isinstance(post.get(k), str) and post[k] for k in ("name", "check", "apply")):
                 raise ValueError(f"{name}.post entries require name, check, and apply")
@@ -402,10 +408,11 @@ def sync_cli(cli: dict, dry: bool, quiet: bool) -> bool:
 
     inst = expand(cli.get("instructions"))
     if inst:
+        source = (REPO / cli["instructions_source"]) if cli.get("instructions_source") else CANON
         if cli.get("method") == "symlink":
-            link(CANON, inst, dry)
+            link(source, inst, dry)
         else:
-            wanted = [CANON] + ([MACHINE] if cli.get("machine_local") else [])
+            wanted = [source] + ([MACHINE] if cli.get("machine_local") else [])
             ensure_imports(inst, wanted, dry)
 
     sk = expand(cli.get("skills_dir"))

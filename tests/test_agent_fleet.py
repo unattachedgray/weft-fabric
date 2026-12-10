@@ -32,7 +32,19 @@ class ManifestTests(unittest.TestCase):
     def test_current_manifest_is_valid(self):
         raw = json.loads((ROOT / "cli-targets.json").read_text())
         clis = self.agentsync.validate_manifest(raw)
-        self.assertEqual([c["name"] for c in clis], ["claude", "codex", "gemini", "cursor", "dsh", "pi"])
+        self.assertEqual([c["name"] for c in clis], ["claude", "codex", "gemini", "cursor", "dsh", "pi", "hermes"])
+
+    def test_invalid_instructions_source_is_rejected(self):
+        for bad in ("/etc/passwd", "../outside.md", "principles/does-not-exist.md", ""):
+            cli = {
+                "name": "dsh",
+                "detect": ["true"],
+                "instructions": "/tmp/x",
+                "instructions_source": bad,
+                "method": "symlink",
+            }
+            with self.assertRaises(ValueError):
+                self.agentsync.validate_manifest({"clis": [cli]})
 
     def test_release_metadata_is_valid_and_compatible(self):
         release = self.agentsync.validate_release(json.loads((ROOT / "fabric-release.json").read_text()))
