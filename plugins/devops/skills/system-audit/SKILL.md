@@ -1,6 +1,6 @@
 ---
 name: system-audit
-description: Audit a Linux machine's hardware, OS, boot pipeline, storage I/O, memory, GPU, services, power/thermals, and networking to identify bottlenecks and speed traps, apply safe verified optimizations, and record before/after results for cross-machine comparison. Use whenever the user asks to audit, benchmark, optimize, speed up, or compare a Linux system's performance.
+description: Audit a Linux machine's hardware, OS, boot pipeline, storage I/O, memory, GPU, services, power/thermals, and networking to identify bottlenecks and speed traps, apply safe verified optimizations, and carry reusable patterns to the next machine. Use whenever the user asks to audit, benchmark, optimize, speed up, or compare a Linux system's performance.
 clis: claude, codex, gemini, dsh, pi
 clis-why: Plain shell diagnostics plus a reviewed root script — works on any Linux host; root steps go through sudo-run.
 ---
@@ -8,7 +8,7 @@ clis-why: Plain shell diagnostics plus a reviewed root script — works on any L
 
 Follow this principled, evidence-first workflow when auditing any Linux machine.
 Do **not** blindly copy fixes from a prior machine — diagnose what actually
-bottlenecks *this* host, then compare findings against past baselines.
+bottlenecks *this* host, then check it against the patterns earlier audits found.
 
 ## Reference Documents
 
@@ -17,10 +17,9 @@ Read these before starting an audit:
 1. [audit-template.md](./references/audit-template.md) — Core optimization
    principles, diagnostic command suite, speed-trap catalog across hardware
    profiles, and the reusable report template.
-2. [baselines.md](./references/baselines.md) — where the cross-machine
-   comparison matrix and the before/after case studies live (the private vault
-   note `system-audit-baselines`, never this repo), plus the lessons carried
-   forward from earlier audits.
+2. [patterns.md](./references/patterns.md) — reusable patterns from earlier
+   audits: lessons, symptoms and the fixes and values that worked. It names no
+   machine.
 
 ## Audit Workflow
 
@@ -36,7 +35,7 @@ Read these before starting an audit:
    - Enabled services, timers, and desktop autostart entries
 2. Compute derived metrics (disk busy %, average read/write latency, cumulative
    `iowait` %, dirty-page ceiling in GiB) instead of quoting raw counters.
-3. Compare the host against the recorded baselines (`wrecall system-audit-baselines`) and rank
+3. Check the host against [patterns.md](./references/patterns.md) and rank
    discovered bottlenecks by **measured impact** (Critical → High → Medium → Low).
 4. Present findings and grouped optimization options to the user **before**
    modifying any system configuration.
@@ -60,15 +59,15 @@ Read these before starting an audit:
    - Test power-profile changes against fan acoustics (some OEM firmware maps
      `performance` to forced max-fan curves).
 
-### Phase 3 — Post-Reboot Verification & Baseline Recording
+### Phase 3 — Post-Reboot Verification & Pattern Capture
 1. After the user reboots, re-run the exact same baseline commands and produce
    a **Before vs. After** table (explicitly noting workload differences such as
    open browsers or prior `apt` runs).
 2. Confirm every tuning persisted across reboot (running kernel version, mounts,
    udev attributes, sysctl, ZRAM, GPU driver match, Wi-Fi powersave, zero failed
    units).
-3. Record the audited machine's before/after summary in the vault note
-   `system-audit-baselines` (see [baselines.md](./references/baselines.md)), and
-   add any newly discovered speed trap, stated without machine identity, to
-   [audit-template.md](./references/audit-template.md) so future audits build
-   on this knowledge.
+3. Add any newly discovered speed trap or lesson to
+   [patterns.md](./references/patterns.md) as a pattern: the symptom, when it
+   matters, the fix and its values. Do not record the machine: no hostname,
+   user, address or serial. The before/after table goes to the user in the
+   report and is not kept.

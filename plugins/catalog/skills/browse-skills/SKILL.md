@@ -73,7 +73,7 @@ Browser and machine operations: authenticated Firefox control, Reddit research t
 | `/devops:plan-and-delegate` | Plan a multi-file change with a strong model, have a cheap sandboxed implementer write each task in its own worktree, then review and merge it yourself. Use only when the owner asks to delegate or plan-and-delegate, or for a change of th... |
 | `/devops:reddit-research` | Serious-research procedure. Check what past sessions and the vault already know (wrecall, raw transcripts), research multi-source, read Reddit through the owner's logged-in browser at a human pace, and bank distilled findings (wnote). Us... |
 | `/devops:sudo-run` | Run commands that need sudo (or any interactive password) by spawning a real terminal window for the password prompt, logging all output to a file, and watching for completion. Built for native Ubuntu Linux (ptyxis, gnome-terminal, x-ter... |
-| `/devops:system-audit` | Audit a Linux machine's hardware, OS, boot pipeline, storage I/O, memory, GPU, services, power/thermals, and networking to identify bottlenecks and speed traps, apply safe verified optimizations, and record before/after results for cross... |
+| `/devops:system-audit` | Audit a Linux machine's hardware, OS, boot pipeline, storage I/O, memory, GPU, services, power/thermals, and networking to identify bottlenecks and speed traps, apply safe verified optimizations, and carry reusable patterns to the next m... |
 | `/devops:wizard` | Generate an interactive bash wizard that walks a human through steps only they can perform (OAuth consoles, hosting dashboards, CI secrets, app registrations). Use when a procedure needs the human at specific gates and would otherwise be... |
 
 ### `reverse-tooling`

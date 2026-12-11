@@ -1,0 +1,78 @@
+# Reusable Patterns From Earlier Audits
+
+Patterns only. Nothing here names a machine, and an audit adds nothing that
+does: this repository is public and carries no machine facts. A pattern is a
+symptom, the condition that makes it matter, and the fix with the values that
+worked. Check each one against measurements on the host in front of you before
+applying it.
+
+## Lessons
+
+1. **Always check `/etc/grub.d/` for proxy or customizer scripts.** `update-grub`
+   plus `grub-set-default 0` silently keeps booting an old kernel when GRUB
+   Customizer replaced entry 0 with a static snapshot. Point the custom entry at
+   the `/boot/vmlinuz` and `/boot/initrd.img` symlinks so it tracks new kernels.
+2. **Keep the running kernel as the fallback during cleanup.** It is the one
+   kernel known to boot; a pinned GRUB entry can still depend on it.
+3. **Never assume the `performance` power profile is free on laptops.** OEM ACPI
+   profiles can force maximum fans whatever the CPU temperature is. Test it,
+   listen, and return to `balanced` if the fans jump at idle.
+4. **Check `RAM size × dirty_ratio` against root storage bandwidth.** Defaults
+   tuned for fast SSDs become multi-second freeze traps on USB, SD or HDD media
+   with 32 GiB of RAM or more.
+5. **Keep privileged changes in one reviewed, syntax-checked script with
+   backups,** run it in a real terminal, and verify every metric after the reboot.
+6. **Compare like with like.** A package upgrade or an open browser before the
+   first measurement inflates write and flush counts; state it beside the numbers.
+
+## Slow root media (USB flash, SD, HDD)
+
+| Symptom | Fix and values that worked |
+| :--- | :--- |
+| Flash detected as a spinning disk (`rotational=1`, `mq-deadline`, `read_ahead_kb=1024`) | udev rule matched on the device's USB vendor:product ID: `rotational=0`, `scheduler=none`, `read_ahead_kb=128` |
+| Root mounted with access-time updates and the 5 s ext4 commit | `noatime,commit=60` on `/` |
+| `/tmp` on the slow disk | `tmpfs` for `/tmp` in `/etc/fstab`, sized to about half of RAM; activates on reboot only |
+| Gigabytes of dirty pages before a flush | `vm.dirty_background_bytes=16M`, `vm.dirty_bytes=64M`, `vm.vfs_cache_pressure=50` |
+| Every log line written twice | `journald` `Storage=volatile` with a 64M cap, remove `/var/log/journal`, disable `rsyslog` |
+| NVIDIA suspend dumps VRAM to disk (`NVreg_TemporaryFilePath=/var`) | set it to `/tmp` once `/tmp` is `tmpfs` |
+| Browser cache and session writes | Firefox `user.js`: `browser.cache.disk.enable=false`, a 512 MiB memory cache, `browser.sessionstore.interval` 60 s |
+
+## Memory, network, limits
+
+| Symptom | Fix and values that worked |
+| :--- | :--- |
+| No swap at all | `systemd-zram-generator`: `zstd`, half of RAM, priority 100; `vm.swappiness=100`, `vm.page-cluster=0` |
+| `fs.inotify.max_user_instances=128` | `max_user_watches=524288`, `max_user_instances=1024` |
+| Wi-Fi power save on (`wifi.powersave = 3`, Intel `iwlwifi`) | NetworkManager `wifi.powersave = 2` |
+| Default `cubic` TCP | `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr` |
+
+## Boot
+
+Units that commonly stall `graphical.target` on a Ubuntu or Mint desktop, worst
+on a small I/O queue. Disable only those the host does not use:
+
+- Live-ISO leftovers: `casper*` (a failing `casper-md5check` is the usual failed unit), `ubiquity`
+- `NetworkManager-wait-online`, `ModemManager`
+- `e2scrub_reap` and the `e2scrub_*` timers, `lvm2-*`, `dm-event`, `md*` timers on a host with no LVM or RAID
+- `cups*` with no printer, `motd-news.timer`
+
+Desktop autostart entries that are usually dead weight (override in
+`~/.config/autostart/`): `ubiquity-mint`, `bump-virtualbox-resolution`, `orca`,
+`onboard`, `mintwelcome`, `warpinator`, `Evolution-alarm-notify`.
+
+## Package and kernel sprawl
+
+- Many installed kernels fill `/boot` and slow every initramfs rebuild. Purge
+  down to the target kernel plus one fallback.
+- A loaded NVIDIA kernel module older than the userspace libraries breaks
+  `nvidia-smi` and NVML until a reboot into the matching DKMS build. Purge
+  packages of the previous driver branch.
+- Reclaim `/var/cache/apt` and stale per-user caches (`~/.cache/Homebrew`,
+  `~/.cache/mintinstall`).
+
+## What a typical result looks like
+
+On a high-RAM laptop that boots from a USB stick, this set cut the time to a
+ready desktop by about half, disk busy time since boot from about 70% to about
+13%, and cumulative `iowait` from about 7% to under 2%. Use these as the order
+of magnitude to expect, not as a target.
