@@ -25,6 +25,15 @@ applying it.
 6. **Compare like with like.** A package upgrade or an open browser before the
    first measurement inflates write and flush counts; state it beside the numbers.
 
+7. **Never bulk-purge the leftover config of removed packages (`dpkg -l | awk '/^rc/'`).**
+   Purging a removed `grub-pc` deletes `/etc/default/grub`, which the installed
+   `grub-efi` shares. The machine still boots from the existing `grub.cfg`, but
+   the next `update-grub` builds from defaults. Review the list by name, leave
+   every `grub*` entry out, and confirm `/etc/default/grub` exists after any
+   package cleanup. Restore it from `/usr/share/grub/default/grub`.
+8. **Put the boot-loader step last and re-verify it after everything else.** A
+   later step in the same script can undo what an earlier check proved.
+
 ## Slow root media (USB flash, SD, HDD)
 
 | Symptom | Fix and values that worked |
@@ -33,6 +42,7 @@ applying it.
 | Root mounted with access-time updates and the 5 s ext4 commit | `noatime,commit=60` on `/` |
 | `/tmp` on the slow disk | `tmpfs` for `/tmp` in `/etc/fstab`, sized to about half of RAM; activates on reboot only |
 | Gigabytes of dirty pages before a flush | `vm.dirty_background_bytes=16M`, `vm.dirty_bytes=64M`, `vm.vfs_cache_pressure=50` |
+| Large copies to one slow external disk on a host whose other disks are fast | Leave the global limits alone; cap that disk only with a udev rule keyed on its serial that writes `1` to `/sys/class/bdi/<maj:min>/strict_limit` and a byte count (512 MiB worked) to `max_bytes`. Measured: peak unwritten data during a 4 GB copy fell from 4.0 GB to 0.4 GB |
 | Every log line written twice | `journald` `Storage=volatile` with a 64M cap, remove `/var/log/journal`, disable `rsyslog` |
 | NVIDIA suspend dumps VRAM to disk (`NVreg_TemporaryFilePath=/var`) | set it to `/tmp` once `/tmp` is `tmpfs` |
 | Browser cache and session writes | Firefox `user.js`: `browser.cache.disk.enable=false`, a 512 MiB memory cache, `browser.sessionstore.interval` 60 s |
