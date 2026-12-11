@@ -43,6 +43,7 @@ applying it.
 | `/tmp` on the slow disk | `tmpfs` for `/tmp` in `/etc/fstab`, sized to about half of RAM; activates on reboot only |
 | Gigabytes of dirty pages before a flush | `vm.dirty_background_bytes=16M`, `vm.dirty_bytes=64M`, `vm.vfs_cache_pressure=50` |
 | Large copies to one slow external disk on a host whose other disks are fast | Leave the global limits alone; cap that disk only with a udev rule keyed on its serial that writes `1` to `/sys/class/bdi/<maj:min>/strict_limit` and a byte count (512 MiB worked) to `max_bytes`. Measured: peak unwritten data during a 4 GB copy fell from 4.0 GB to 0.4 GB |
+| External USB 3.2 Gen2 UAS NVMe SSD reported as spinning disk (`rotational=1`, `ID_BUS=ata`, assigned `bfq` + `read_ahead_kb=8192`) | Override built-in `60-ioschedulers` / `61-writeback-limits` with a priority `62-` udev rule keyed on `ENV{ID_SERIAL_SHORT}`: `rotational=0`, `scheduler=none`, `read_ahead_kb=256`, `bdi/strict_limit=1`, `bdi/max_bytes=268435456` (256 MiB) |
 | Every log line written twice | `journald` `Storage=volatile` with a 64M cap, remove `/var/log/journal`, disable `rsyslog` |
 | NVIDIA suspend dumps VRAM to disk (`NVreg_TemporaryFilePath=/var`) | set it to `/tmp` once `/tmp` is `tmpfs` |
 | Browser cache and session writes | Firefox `user.js`: `browser.cache.disk.enable=false`, a 512 MiB memory cache, `browser.sessionstore.interval` 60 s |
@@ -55,6 +56,7 @@ applying it.
 | `fs.inotify.max_user_instances=128` | `max_user_watches=524288`, `max_user_instances=1024` |
 | Wi-Fi power save on (`wifi.powersave = 3`, Intel `iwlwifi`) | NetworkManager `wifi.powersave = 2` |
 | Default `cubic` TCP | `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr` |
+| `ananicy-cpp` hitting its default `MemoryHigh=16M` cgroup cap and swapping into ZRAM (modern rule sets use ~18–23 MiB RSS) | Systemd drop-in raising `MemoryHigh=48M`, `MemoryMax=96M` (measured: swap dropped to `0 B`) |
 
 ## Boot
 
@@ -69,6 +71,28 @@ on a small I/O queue. Disable only those the host does not use:
 Desktop autostart entries that are usually dead weight (override in
 `~/.config/autostart/`): `ubiquity-mint`, `bump-virtualbox-resolution`, `orca`,
 `onboard`, `mintwelcome`, `warpinator`, `Evolution-alarm-notify`.
+
+Boot stalls and early-boot errors on modern Wayland / rolling desktops:
+
+- **Plymouth `two-step` end-animation stall (`UseEndAnimation=true`):**
+  Multi-frame splash themes can hold `plymouth-quit.service` on
+  `graphical.target`'s critical chain for 4+ s before the display manager
+  starts. Remove `splash` from the kernel cmdline (and rebuild bootloader /
+  initramfs) or set `UseEndAnimation=false` (measured: userspace boot dropped
+  ~3.3–4.3 s).
+- **Invalid `/etc/vconsole.conf` `KEYMAP`** (e.g. `KEYMAP=ko`, which does not
+  exist in `kbd`): causes `systemd-vconsole-setup` to fail repeatedly at boot.
+  Keep `XKBLAYOUT` for Wayland/X11, set `KEYMAP=us` for TTY, and rebuild
+  initramfs.
+
+## Hybrid GPU, power daemons, and rolling maintenance
+
+| Symptom | Fix and values that worked |
+| :--- | :--- |
+| NVIDIA `PreserveVideoMemoryAllocations` active while `nvidia-{suspend,hibernate,resume}.service` are disabled (`/usr/lib/systemd/system-sleep/nvidia` only runs `resume` on `post`) | Enable `nvidia-suspend.service`, `nvidia-hibernate.service`, and `nvidia-resume.service`; set `options nvidia NVreg_TemporaryFilePath=/tmp` when `/tmp` is `tmpfs` |
+| `intel_lpmd.service` enabled on pre-Meteor-Lake CPUs with no platform XML (falls back to `<Mode>-1</Mode>` no-op while logging `sched_itmt_enabled` errors) | Disable `intel_lpmd.service` |
+| `nvidia-powerd.service` failing startup on OEM BIOS lacking JPAC/DC tables (`CRITICAL! JpacCore::startUp() failed` + continuous error spam and idle CPU burn) | Disable `nvidia-powerd.service` and confirm GPU still enters fine-grained Runtime D3cold (`suspended`, Video Memory `Off`) |
+| Unbounded pacman cache or unchecked btrfs on rolling installs | Enable `paccache.timer` and `btrfs-scrub@-.timer` |
 
 ## Package and kernel sprawl
 

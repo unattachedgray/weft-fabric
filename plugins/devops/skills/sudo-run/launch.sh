@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opens a NEW terminal window that runs runner.sh for the given job dir.
-# Native Ubuntu Linux support (ptyxis, gnome-terminal, x-terminal-emulator, xterm).
+# Native Linux support (ptyxis, gnome-terminal, alacritty, konsole, x-terminal-emulator, xterm).
 # Falls back to Windows Terminal / WSL (wt.exe, cmd.exe) if running under WSL.
 # Returns immediately — the window runs detached.
 #
@@ -59,12 +59,18 @@ launch_and_verify() {
   return 1
 }
 
-# 1. Native Ubuntu Linux Terminal Emulators
+# 1. Native Linux Terminal Emulators
 if command -v ptyxis >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   launch_and_verify "ptyxis" ptyxis --new-window --title "sudo-runner" -- bash "$RUNNER" "$JOB_DIR" && exit 0
 fi
 if command -v gnome-terminal >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   launch_and_verify "gnome-terminal" gnome-terminal --window --title="sudo-runner" -- bash "$RUNNER" "$JOB_DIR" && exit 0
+fi
+if command -v alacritty >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  launch_and_verify "alacritty" alacritty --title "sudo-runner" -e bash "$RUNNER" "$JOB_DIR" && exit 0
+fi
+if command -v konsole >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  launch_and_verify "konsole" konsole --separate -p tabtitle="sudo-runner" -e bash "$RUNNER" "$JOB_DIR" && exit 0
 fi
 if command -v x-terminal-emulator >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   launch_and_verify "x-terminal-emulator" x-terminal-emulator -e bash "$RUNNER" "$JOB_DIR" && exit 0

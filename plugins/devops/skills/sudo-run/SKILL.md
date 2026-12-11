@@ -18,7 +18,7 @@ full log and exit code back to you** when the job ends.
 
 ## Files in this skill
 - `run.sh` — the one command for a root script: syntax check, open the window, wait, print the log, exit with the script's code.
-- `launch.sh` — opens the new terminal window (native Ubuntu: `ptyxis`, `gnome-terminal`, `x-terminal-emulator`; WSL fallback: `wt.exe`, `cmd.exe`).
+- `launch.sh` — opens the new terminal window (native Linux: `ptyxis`, `gnome-terminal`, `alacritty`, `konsole`, `x-terminal-emulator`, `xterm`; WSL fallback: `wt.exe`, `cmd.exe`).
 - `runner.sh` — runs inside the window: shows the commands with line numbers, authenticates sudo, runs the job, tees to `output.log`, writes `exit_code`. A watchdog in it reports and tries to resume a job process that froze.
 - `wait.sh` — blocks until a job ends and reports it. It also returns when the window was closed or the job froze, so you never wait on a job that cannot finish.
 
