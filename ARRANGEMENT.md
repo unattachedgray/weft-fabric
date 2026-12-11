@@ -102,8 +102,9 @@ tools/            symlinked into ~/.local/bin by agentsync
   wfleet          which machines are converged, and sync them
   wremote         behind wagent mesh/run/update/vault-heal: ssh mesh, run
                   anywhere, fleet updates, vault self-heal (FLEET.md)
-  updateall       update every package manager present (apt/dnf/snap/flatpak/
-                  npm/pipx/brew/fwupd); only firmware and release upgrades ask
+  updateall       update every package manager present (apt/dnf/pacman/paru/yay/
+                  snap/flatpak/npm/pipx/brew/fwupd); only firmware and release
+                  upgrades ask
 ```
 
 The older `agentsync`, `wfleet`, and `wmachine` names are compatibility aliases,

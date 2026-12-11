@@ -2,10 +2,10 @@
 # updateall — refresh every package manager present on this machine.
 #
 # One tool for every box in the fabric: each backend runs only when its command
-# exists, so an Ubuntu workstation takes the apt/snap/pipx/brew path and a
-# Fedora WSL box takes the dnf/npm path from this same file. agentsync links it
-# into ~/.local/bin. For 'sudo updateall' to resolve as well, sudo's secure_path
-# needs a one-time symlink on each machine:
+# exists, so an Ubuntu workstation takes the apt/snap/pipx/brew path, a Fedora
+# WSL box takes dnf/npm, and an Arch/CachyOS box takes pacman/paru/yay from this
+# same file. agentsync links it into ~/.local/bin. For 'sudo updateall' to
+# resolve as well, sudo's secure_path needs a one-time symlink on each machine:
 #     sudo ln -s ~/.local/bin/updateall /usr/local/bin/updateall
 #
 # Everything that is an ordinary update runs unattended: package upgrades,
@@ -17,7 +17,7 @@
 # it undone. Without a terminal (cron) nothing is asked and both stay undone.
 #
 #   updateall            update everything; ask about firmware / release upgrade
-#   updateall -i         interactive: let apt/dnf/flatpak confirm each transaction
+#   updateall -i         interactive: let apt/dnf/pacman/flatpak confirm each transaction
 #   updateall -n         dry run: list what would be updated, change nothing
 #   updateall -q         quiet: only print backends that had updates
 #   updateall -b         batch: never ask; leave firmware / release upgrade undone
@@ -90,7 +90,7 @@ if [ "$(id -u)" -ne 0 ]; then
             fi
             sudo -v || { echo "${RED}sudo authentication failed${RST}" >&2; exit 1; }
         fi
-        ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+        ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) </dev/null >/dev/null 2>&1 &
         SUDO_KEEPALIVE=$!
     fi
 else
@@ -209,6 +209,96 @@ if have dnf; then
     fi
 fi
 
+# ---------- pacman (Arch / CachyOS) ----------
+if have pacman; then
+    head_ pacman
+    if [ -e /var/lib/pacman/db.lck ]; then
+        echo "${YLW}another pacman process holds /var/lib/pacman/db.lck — skipping pacman${RST}"
+        SKIPPED+=(pacman)
+    else
+        PY=(); [ "$ASK" = 1 ] || PY=(--noconfirm)
+        if have checkupdates; then
+            # checkupdates syncs into a private temp db as an unprivileged user,
+            # so -n dry runs work without sudo and never leave a partial-upgrade
+            # sync db behind. Exit 0 = updates available, 2 = up to date.
+            pending=$(LC_ALL=C checkupdates 2>"$ERRF"); rc=$?
+            if [ "$rc" -eq 0 ] && [ -n "$pending" ]; then
+                n=$(printf '%s\n' "$pending" | wc -l)
+                echo "$n package(s) upgradable"
+                printf '%s\n' "$pending" | sed 's/^/  /'
+                run $SUDO pacman -Syu "${PY[@]}" && UPDATED+=("pacman ($n)") || FAILED+=(pacman)
+            elif [ "$rc" -eq 2 ] || { [ "$rc" -eq 0 ] && [ -z "$pending" ]; }; then
+                note "pacman: nothing to do"
+            else
+                sed 's/^/  /' "$ERRF" >&2
+                FAILED+=("pacman check")
+            fi
+        elif [ "$DRY" = 1 ]; then
+            note "pacman: checkupdates not installed, checking cached sync db"
+            pending=$(LC_ALL=C pacman -Qu 2>/dev/null || true)
+            if [ -n "$pending" ]; then
+                n=$(printf '%s\n' "$pending" | wc -l)
+                echo "$n package(s) upgradable (cached db)"
+                printf '%s\n' "$pending" | sed 's/^/  /'
+                run $SUDO pacman -Syu "${PY[@]}" && UPDATED+=("pacman ($n)") || FAILED+=(pacman)
+            else
+                note "pacman: nothing to do (cached db)"
+            fi
+        else
+            run $SUDO pacman -Syu "${PY[@]}" && UPDATED+=(pacman) || FAILED+=(pacman)
+        fi
+
+        # Orphaned dependencies, matching apt/dnf autoremove.
+        if [ ! -e /var/lib/pacman/db.lck ]; then
+            orphans=$(LC_ALL=C pacman -Qtdq 2>/dev/null || true)
+            if [ -n "$orphans" ]; then
+                mapfile -t orphan_arr <<<"$orphans"
+                cnt=${#orphan_arr[@]}
+                echo "$cnt orphaned package(s) no longer required:"
+                printf '  %s\n' "${orphan_arr[@]}"
+                run $SUDO pacman -Rns "${PY[@]}" "${orphan_arr[@]}" && UPDATED+=("orphans ($cnt)") || FAILED+=(orphans)
+            fi
+        fi
+    fi
+fi
+
+# ---------- AUR (paru / yay) ----------
+AUR=
+if have paru; then AUR=paru
+elif have yay; then AUR=yay
+fi
+if [ -n "$AUR" ] && have pacman; then
+    head_ "aur ($AUR)"
+    if [ "$(id -u)" -eq 0 ]; then
+        note "$AUR: skipping AUR updates while running as root"
+        SKIPPED+=("$AUR")
+    elif [ -e /var/lib/pacman/db.lck ]; then
+        echo "${YLW}another pacman process holds /var/lib/pacman/db.lck — skipping $AUR${RST}"
+        SKIPPED+=("$AUR")
+    else
+        pending=$(LC_ALL=C "$AUR" -Qua 2>"$ERRF"); rc=$?
+        if [ -n "$pending" ]; then
+            n=$(printf '%s\n' "$pending" | wc -l)
+            echo "$n AUR package(s) upgradable"
+            printf '%s\n' "$pending" | sed 's/^/  /'
+            AY=()
+            if [ "$ASK" = 0 ]; then
+                if [ "$AUR" = paru ]; then
+                    AY=(--noconfirm --skipreview)
+                else
+                    AY=(--noconfirm --answerdiff None --answerclean None)
+                fi
+            fi
+            run "$AUR" -Sua "${AY[@]}" && UPDATED+=("$AUR ($n)") || FAILED+=("$AUR")
+        elif [ "$rc" -ne 0 ] && [ -s "$ERRF" ]; then
+            sed 's/^/  /' "$ERRF" >&2
+            FAILED+=("$AUR check")
+        else
+            note "$AUR: nothing to do"
+        fi
+    fi
+fi
+
 # ---------- snap ----------
 if have snap; then
     head_ snap
@@ -302,8 +392,8 @@ fi
 if have fwupdmgr && [ "$WSL" = 0 ]; then
     head_ firmware
     fwupdmgr refresh --force >/dev/null 2>&1 || true
-    if fwupdmgr get-updates >/dev/null 2>&1; then
-        fwupdmgr get-updates 2>/dev/null | grep -B1 'New version' \
+    if LC_ALL=C fwupdmgr get-updates >/dev/null 2>&1; then
+        LC_ALL=C fwupdmgr get-updates 2>/dev/null | grep -B1 'New version' \
             | grep -v -- '^--' | sed -E 's/^[[:space:]│├└─]+//; s/^/  /'
         # A BIOS flash is not a package upgrade: one of the two questions.
         big firmware "apply the firmware update(s) above (fwupdmgr update)" "$PRE_FW" $SUDO fwupdmgr update -y
@@ -384,6 +474,11 @@ elif have dnf; then
             echo "${YLW}reboot required${RST}"
         fi
         printf '%s\n' "$nr" | sed -n 's/^[[:space:]]*\* */  /p'
+    fi
+elif have pacman; then
+    # On Arch/CachyOS, upgrading the running kernel replaces /usr/lib/modules/$(uname -r).
+    if [ ! -d "/usr/lib/modules/$(uname -r)" ]; then
+        echo "${YLW}reboot required${RST} (running kernel $(uname -r) was replaced)"
     fi
 fi
 [ ${#FAILED[@]} -eq 0 ]
