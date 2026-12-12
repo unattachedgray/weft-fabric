@@ -159,11 +159,23 @@ class WakeTests(unittest.TestCase):
              patch.object(self.w, "_local_gw_macs", return_value={"11:22:33:44:55:66"}):
             self.assertEqual(self.w.cmd_wake_lan("alienware"), 1)
         sent = []
-        with patch.object(self.w, "_wake_info", return_value=wake), \
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(self.w, "WAKE_STATE_DIR", Path(tmp)), \
+             patch.object(self.w, "_wake_info", return_value=wake), \
              patch.object(self.w, "members", return_value={"venge": "local"}), \
              patch.object(self.w, "_send_wol_local", side_effect=lambda *a: sent.append(a)):
             self.assertEqual(self.w.cmd_wake_lan("alienware"), 0)
+            # Immediate repeat within cooldown must fail closed (rate limited).
+            self.assertEqual(self.w.cmd_wake_lan("alienware"), 1)
         self.assertEqual(sent, [("c4:03:a8:bb:9b:ee", "192.168.1.255", "192.168.1.113")])
+
+    def test_send_wol_local_rejects_public_ips_and_bad_macs(self):
+        with self.assertRaises(ValueError):
+            self.w._send_wol_local("ff:ff:ff:ff:ff:ff", "192.168.1.255", "192.168.1.113")
+        with self.assertRaises(ValueError):
+            self.w._send_wol_local("00:00:00:00:00:00", "192.168.1.255", "192.168.1.113")
+        with self.assertRaises(RuntimeError):
+            self.w._send_wol_local("c4:03:a8:bb:9b:ee", "8.8.8.8", "1.1.1.1")
 
     def test_ssh_awake_handles_timeout_without_crashing(self):
         from unittest.mock import patch

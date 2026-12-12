@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,8 @@ HOME = Path.home()
 FLEET = HOME / ".config" / "agents" / "fleet.json"
 MESH = HOME / ".config" / "agents" / "mesh.json"
 MESH_STATE = HOME / ".config" / "agents" / "mesh-state.json"
+WAKE_STATE_DIR = HOME / ".local" / "state" / "weft-wake"
+WAKE_MIN_INTERVAL_S = 5.0
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 PATH_PREFIX = 'export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:$PATH"; '
@@ -547,14 +550,31 @@ def _local_gw_macs() -> set[str]:
     return macs
 
 
+def _valid_mac(mac: str) -> bytes:
+    cleaned = mac.replace(":", "").replace("-", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{12}", cleaned) or cleaned in ("0" * 12, "f" * 12):
+        raise ValueError(f"invalid MAC {mac!r}")
+    return bytes.fromhex(cleaned)
+
+
+def _private_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        return addr.is_private and not addr.is_loopback and not addr.is_link_local
+    except ValueError:
+        return False
+
+
 def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
     import socket as _sock
-    raw_mac = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    raw_mac = _valid_mac(mac)
     pkt = b"\xff" * 6 + raw_mac * 16
     targets = []
     for ip in (broadcast, lan_ip):
-        if ip and ip not in targets:
+        if ip and _private_ipv4(ip) and ip not in targets:
             targets.append(ip)
+    if not targets:
+        raise RuntimeError("refused: no valid private IPv4 wake destination")
     with _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM) as s:
         s.setsockopt(_sock.SOL_SOCKET, _sock.SO_BROADCAST, 1)
         for _ in range(3):
@@ -597,6 +617,29 @@ def _send_wol(name: str, wake: dict, known: dict[str, str]) -> str:
     return f"via {relay}"
 
 
+def _check_wake_rate_limit(name: str) -> bool:
+    """Fail-closed per-target cooldown so a misbehaving leaf cannot flood WoL packets."""
+    try:
+        WAKE_STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(WAKE_STATE_DIR, 0o700)
+        stamp = WAKE_STATE_DIR / f"{name}.ts"
+        now = time.time()
+        if stamp.is_file():
+            try:
+                last = float(stamp.read_text(encoding="utf-8").strip())
+                if now - last < WAKE_MIN_INTERVAL_S:
+                    return False
+            except (ValueError, OSError):
+                pass
+        tmp = stamp.with_suffix(".tmp")
+        tmp.write_text(f"{now:.3f}\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(stamp)
+        return True
+    except OSError:
+        return False
+
+
 def cmd_wake_lan(name: str) -> int:
     """Emit local-LAN WoL magic packets for a single mesh member (relay endpoint)."""
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
@@ -610,7 +653,14 @@ def cmd_wake_lan(name: str) -> int:
     if not _is_on_local_lan(wake, known):
         print(f"wremote wake-lan: {name} is not on this host's local LAN", file=sys.stderr)
         return 1
-    _send_wol_local(wake["mac"], wake.get("broadcast", "255.255.255.255"), wake.get("lan_ip", ""))
+    if not _check_wake_rate_limit(name):
+        print(f"wremote wake-lan: rate limited ({WAKE_MIN_INTERVAL_S:g}s cooldown for {name})", file=sys.stderr)
+        return 1
+    try:
+        _send_wol_local(wake["mac"], wake.get("broadcast", ""), wake.get("lan_ip", ""))
+    except (ValueError, RuntimeError) as exc:
+        print(f"wremote wake-lan: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
