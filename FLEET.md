@@ -313,18 +313,21 @@ calls on demand when its NIC supports Wake-on-LAN or Wake-on-WLAN (`s2idle` +
 
 1. **Discovery (`wagent mesh`):** when collecting from each reachable member,
    `wremote` inspects the default-route LAN interface for an active WoWLAN
-   (`iw <phy> wowlan show`) or Ethernet WoL (`ethtool`) flag and records its
-   MAC, LAN IP, and broadcast address. When another mesh member shares that
-   broadcast subnet (preferring the owner host), `wagent mesh` assigns it as
-   the `relay` and writes the `wake` block into every member's
-   `~/.config/agents/mesh.json`. Hosts can also override `wake` explicitly in
-   `fleet.json`.
+   (`iw <phy> wowlan show`) or Ethernet WoL (`ethtool` / sysfs `power/wakeup`)
+   flag and records its MAC, LAN IP, broadcast address, and default-gateway ARP
+   MAC (`gw_mac`). When another mesh member shares that physical LAN (matched
+   by `gw_mac`, so two sites both using `192.168.1.0/24` never collide;
+   preferring the owner host), `wagent mesh` assigns it as the `relay` and
+   writes the `wake` block into every member's `~/.config/agents/mesh.json`.
+   Hosts can also override `wake` explicitly in `fleet.json`.
 2. **Calling (`wagent wake` / `wagent run --wake`):**
-   - On the same LAN subnet (or on the `relay` host itself): sends UDP magic
-     packets directly to the member's broadcast and LAN IP (ports 9 and 7).
-   - From an off-LAN Tailscale peer: SSHes to `relay` to emit the LAN magic
-     packets, then polls the target directly over Tailscale SSH until it
-     answers.
+   - On the same physical LAN (matching `gw_mac`, or on the `relay` host
+     itself): sends UDP magic packets directly to the member's broadcast and
+     LAN IP (ports 9 and 7).
+   - From an off-LAN Tailscale peer: SSHes to `relay` running the fixed verb
+     `~/.local/bin/wremote wake-lan <member>` (the relay reads MAC/IP from its
+     own local `mesh.json` — no shell or arbitrary Python is passed), then
+     polls the target directly over Tailscale SSH until it answers.
    - Once reachable, if `clamshell-wake-guard` is installed on the target,
      `wremote` calls `clamshell-wake-guard hold <lease> [--full-speed]` to keep
      it awake for the job and optionally lift closed-lid thermal throttling.
@@ -346,9 +349,26 @@ calls on demand when its NIC supports Wake-on-LAN or Wake-on-WLAN (`s2idle` +
      opened or during an explicit `--full-speed` boost lease (with a thermal
      ceiling backstop).
 
-A member whose SSH key to the `relay` host is restricted by a hand-placed
-forced command cannot relay magic packets through that host; peers with normal
-mesh SSH to the relay can wake directly or via relay.
+A member whose SSH key to the `relay` host is restricted by `weft-remote-gate`
+can still relay wake packets when `weft-remote-gate` allowlists the fixed
+`~/.local/bin/wremote wake-lan <member>` command (no shell, no caller-supplied
+MAC/IP); otherwise it cannot relay through that host.
+
+### AMM peer mesh & planned tandem rollout (2026-12-11)
+
+Machines that run AMM reuse the mesh's pinned host keys
+(`~/.ssh/weft-mesh_known_hosts`) for AMM's forward-only loopback peer tunnels
+(`amm-peer` / `amm-peer-tunnel@.service`) while keeping separate restricted
+keys (`command="/bin/false"`, `permitopen="127.0.0.1:8765"`) that never carry
+login authority.
+
+**Planned (under review, not yet implemented):** a canary-staged, rollback-safe
+tandem update flow (`wagent rollout`) that updates both `weft-fabric` and AMM
+in risk order (`local` → LAN canary → remote site) with idle-gated restarts,
+Open WebUI frontend build compatibility pre-checks, and automatic rollback on
+failed health probes — without ever mutating `sshd`, Tailscale, login
+`authorized_keys`, or `weft-mesh.conf`. Full specification and requirements
+live in `~/AI/amm/docs/FLEET-ROLLOUT-PLAN.md`.
 
 ### Vault tokens survive a sleeping leaf
 

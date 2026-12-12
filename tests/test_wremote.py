@@ -103,5 +103,89 @@ class RunQuotingTests(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "b")
 
 
+class WakeTests(unittest.TestCase):
+    def setUp(self):
+        self.w = load_wremote()
+
+    def test_wake_entry_distinguishes_sites_sharing_same_subnet(self):
+        from unittest.mock import patch
+        state = {
+            "hub": {"ip": "100.0.0.1", "lan": {"mac": "aa:aa:aa:aa:aa:01", "lan_ip": "192.168.1.100", "broadcast": "192.168.1.255", "gw_mac": "28:94:01:57:ce:cb", "capable": False}},
+            "gpu": {"ip": "100.0.0.2", "lan": {"mac": "aa:aa:aa:aa:aa:02", "lan_ip": "192.168.1.113", "broadcast": "192.168.1.255", "gw_mac": "28:94:01:57:ce:cb", "capable": True}},
+            "other_site": {"ip": "100.0.0.3", "lan": {"mac": "aa:aa:aa:aa:aa:03", "lan_ip": "192.168.1.125", "broadcast": "192.168.1.255", "gw_mac": "11:22:33:44:55:66", "capable": True}},
+        }
+        with patch.object(self.w, "owner_name", return_value="hub"), patch.object(self.w, "read_json", return_value={}):
+            gpu_wake = self.w.wake_entry_for("gpu", state)
+            other_wake = self.w.wake_entry_for("other_site", state)
+        self.assertEqual(gpu_wake["relay"], "hub")
+        self.assertEqual(gpu_wake["gw_mac"], "28:94:01:57:ce:cb")
+        # other_site shares 192.168.1.255 with hub, but has a different router MAC -> must not pick hub as relay.
+        self.assertNotIn("relay", other_wake)
+
+    def test_send_wol_relays_when_remote_site_shares_same_broadcast(self):
+        from unittest.mock import patch
+        wake = {"mac": "c4:03:a8:bb:9b:ee", "lan_ip": "192.168.1.113", "broadcast": "192.168.1.255",
+                "gw_mac": "28:94:01:57:ce:cb", "relay": "venge"}
+        known = {"venge": "venge", "alienware": "alienware", "work": "local"}
+        calls = []
+        fake_ok = subprocess.CompletedProcess(["ssh"], 0, "", "")
+        with patch.object(self.w, "_local_broadcasts", return_value={"192.168.1.255"}), \
+             patch.object(self.w, "_local_gw_macs", return_value={"11:22:33:44:55:66"}), \
+             patch.object(self.w, "_send_wol_local", side_effect=AssertionError("must not send locally on another site")), \
+             patch.object(self.w, "execute", side_effect=lambda h, s, timeout=20: (calls.append((h, s)), fake_ok)[1]):
+            via = self.w._send_wol("alienware", wake, known)
+        self.assertEqual(via, "via venge")
+        self.assertEqual(calls[0], ("venge", "~/.local/bin/wremote wake-lan alienware"))
+
+    def test_send_wol_uses_local_lan_when_gw_mac_matches(self):
+        from unittest.mock import patch
+        wake = {"mac": "c4:03:a8:bb:9b:ee", "lan_ip": "192.168.1.113", "broadcast": "192.168.1.255",
+                "gw_mac": "28:94:01:57:ce:cb", "relay": "venge"}
+        known = {"venge": "venge", "peer_same_lan": "local"}
+        sent = []
+        with patch.object(self.w, "_local_gw_macs", return_value={"28:94:01:57:ce:cb"}), \
+             patch.object(self.w, "_send_wol_local", side_effect=lambda *a: sent.append(a)):
+            via = self.w._send_wol("alienware", wake, known)
+        self.assertEqual(via, "local LAN")
+        self.assertEqual(len(sent), 1)
+
+    def test_wake_lan_rejects_bad_names_and_off_lan_targets(self):
+        from unittest.mock import patch
+        self.assertEqual(self.w.cmd_wake_lan("alienware;rm"), 2)
+        wake = {"mac": "c4:03:a8:bb:9b:ee", "lan_ip": "192.168.1.113", "broadcast": "192.168.1.255",
+                "gw_mac": "28:94:01:57:ce:cb", "relay": "venge"}
+        with patch.object(self.w, "_wake_info", return_value=wake), \
+             patch.object(self.w, "members", return_value={"venge": "venge", "work": "local"}), \
+             patch.object(self.w, "_local_gw_macs", return_value={"11:22:33:44:55:66"}):
+            self.assertEqual(self.w.cmd_wake_lan("alienware"), 1)
+        sent = []
+        with patch.object(self.w, "_wake_info", return_value=wake), \
+             patch.object(self.w, "members", return_value={"venge": "local"}), \
+             patch.object(self.w, "_send_wol_local", side_effect=lambda *a: sent.append(a)):
+            self.assertEqual(self.w.cmd_wake_lan("alienware"), 0)
+        self.assertEqual(sent, [("c4:03:a8:bb:9b:ee", "192.168.1.255", "192.168.1.113")])
+
+    def test_ssh_awake_handles_timeout_without_crashing(self):
+        from unittest.mock import patch
+        with patch.object(self.w.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ssh"], 8)):
+            self.assertFalse(self.w._ssh_awake("alienware"))
+
+    def test_wake_one_polls_until_awake_and_extends_lease(self):
+        from unittest.mock import patch
+        wake = {"mac": "c4:03:a8:bb:9b:ee", "lan_ip": "192.168.1.113", "broadcast": "192.168.1.255", "relay": "venge"}
+        awake_seq = iter([False, False, True])
+        leases = []
+        with patch.object(self.w, "_ssh_awake", side_effect=lambda h: next(awake_seq)), \
+             patch.object(self.w, "_wake_info", return_value=wake), \
+             patch.object(self.w, "_send_wol", return_value="via venge"), \
+             patch.object(self.w, "_extend_wake_lease", side_effect=lambda h, l, f: (leases.append((h, l, f)), "held 300s")[1]), \
+             patch.object(self.w.time, "sleep"):
+            ok, msg = self.w.wake_one("alienware", "alienware", {"venge": "venge"}, wait=True, timeout=60, lease=300, full_speed=True)
+        self.assertTrue(ok)
+        self.assertIn("via venge", msg)
+        self.assertIn("held 300s", msg)
+        self.assertEqual(leases, [("alienware", 300, True)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -229,10 +229,14 @@ def lan_info():
     except Exception:
         return {}
     dev = ""
+    gw_ip = ""
     for line in route.splitlines():
         m = re.search(r"\bdev\s+(\S+)", line)
         if m and not m.group(1).startswith(("tailscale", "tun", "wg", "lo")):
             dev = m.group(1)
+            mg = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", line)
+            if mg:
+                gw_ip = mg.group(1)
             break
     if not dev:
         return {}
@@ -246,6 +250,15 @@ def lan_info():
         return {}
     lan_ip = m_ip.group(1)
     brd = m_ip.group(2) or (lan_ip.rsplit(".", 1)[0] + ".255")
+    gw_mac = ""
+    if gw_ip:
+        try:
+            neigh = subprocess.check_output(["ip", "neigh", "show", gw_ip, "dev", dev], text=True, stderr=subprocess.DEVNULL)
+            mn = re.search(r"\blladdr\s+(([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})", neigh)
+            if mn:
+                gw_mac = mn.group(1).lower()
+        except Exception:
+            pass
     capable = False
     if shutil.which("iw") and os.path.isdir(f"/sys/class/net/{dev}/wireless"):
         try:
@@ -255,15 +268,25 @@ def lan_info():
                 capable = True
         except Exception:
             pass
-    elif shutil.which("ethtool"):
-        try:
-            eth = subprocess.check_output(["ethtool", dev], text=True, stderr=subprocess.DEVNULL)
-            m_wol = re.search(r"^\s*Wake-on:\s*(\S+)", eth, re.M)
-            if m_wol and "g" in m_wol.group(1):
-                capable = True
-        except Exception:
-            pass
-    return {"dev": dev, "mac": mac, "lan_ip": lan_ip, "broadcast": brd, "capable": capable}
+    else:
+        if shutil.which("ethtool"):
+            try:
+                eth = subprocess.check_output(["ethtool", dev], text=True, stderr=subprocess.DEVNULL)
+                m_wol = re.search(r"^\s*Wake-on:\s*(\S+)", eth, re.M)
+                if m_wol and "g" in m_wol.group(1):
+                    capable = True
+            except Exception:
+                pass
+        if not capable:
+            try:
+                if open(f"/sys/class/net/{dev}/device/power/wakeup").read().strip() == "enabled":
+                    capable = True
+            except OSError:
+                pass
+    out = {"dev": dev, "mac": mac, "lan_ip": lan_ip, "broadcast": brd, "capable": capable}
+    if gw_mac:
+        out["gw_mac"] = gw_mac
+    return out
 
 pub = open(os.path.expanduser("~/.ssh/id_ed25519.pub")).read().split()
 print(json.dumps({"hostname": socket.gethostname(), "user": getpass.getuser(), "ip": sys.argv[1],
@@ -360,18 +383,28 @@ def wake_entry_for(name: str, state: dict) -> dict | None:
         "lan_ip": (override or {}).get("lan_ip") or lan.get("lan_ip", ""),
         "broadcast": (override or {}).get("broadcast") or lan.get("broadcast", ""),
     }
+    gw_mac = ((override or {}).get("gw_mac") or lan.get("gw_mac") or "").lower()
+    if gw_mac:
+        entry["gw_mac"] = gw_mac
     if not entry["mac"]:
         return None
+    def same_lan(other_lan: dict) -> bool:
+        other_gw = (other_lan.get("gw_mac") or "").lower()
+        if gw_mac and other_gw:
+            return gw_mac == other_gw
+        if gw_mac or other_gw:
+            return False
+        return bool(entry["broadcast"]) and other_lan.get("broadcast") == entry["broadcast"]
     relay = (override or {}).get("relay")
     if not relay:
-        # Prefer the owner host when it shares the member's LAN broadcast subnet.
+        # Prefer the owner host when it shares the member's physical LAN (matched by gateway MAC).
         owner = owner_name()
-        owner_brd = ((state.get(owner) or {}).get("lan") or {}).get("broadcast")
-        if owner != name and owner_brd and owner_brd == entry["broadcast"]:
+        owner_lan = (state.get(owner) or {}).get("lan") or {}
+        if owner != name and same_lan(owner_lan):
             relay = owner
         else:
             for other, ometa in sorted(state.items()):
-                if other != name and ((ometa.get("lan") or {}).get("broadcast") == entry["broadcast"]):
+                if other != name and same_lan(ometa.get("lan") or {}):
                     relay = other
                     break
     if relay:
@@ -491,6 +524,29 @@ def _local_broadcasts() -> set[str]:
         return set()
 
 
+def _local_gw_macs() -> set[str]:
+    """Gateway ARP MACs of local non-VPN default routes — distinguishes sites sharing 192.168.1.0/24."""
+    try:
+        route = subprocess.check_output(["ip", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return set()
+    macs = set()
+    for line in route.splitlines():
+        md = re.search(r"\bdev\s+(\S+)", line)
+        mg = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", line)
+        if not md or not mg or md.group(1).startswith(("tailscale", "tun", "wg", "lo")):
+            continue
+        try:
+            neigh = subprocess.check_output(["ip", "neigh", "show", mg.group(1), "dev", md.group(1)],
+                                            text=True, stderr=subprocess.DEVNULL)
+            mn = re.search(r"\blladdr\s+(([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})", neigh)
+            if mn:
+                macs.add(mn.group(1).lower())
+        except Exception:
+            pass
+    return macs
+
+
 def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
     import socket as _sock
     raw_mac = bytes.fromhex(mac.replace(":", "").replace("-", ""))
@@ -511,37 +567,65 @@ def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
             time.sleep(0.15)
 
 
-def _send_wol(wake: dict, known: dict[str, str]) -> str:
+def _is_on_local_lan(wake: dict, known: dict[str, str]) -> bool:
+    brd = wake.get("broadcast", "")
+    relay = wake.get("relay", "")
+    gw_mac = (wake.get("gw_mac") or "").lower()
+    return (
+        bool(relay and known.get(relay) == "local")
+        or (bool(gw_mac) and gw_mac in _local_gw_macs())
+        or (not relay and not gw_mac and bool(brd) and brd in _local_broadcasts())
+    )
+
+
+def _send_wol(name: str, wake: dict, known: dict[str, str]) -> str:
     mac = wake["mac"]
     brd = wake.get("broadcast", "255.255.255.255")
     lan_ip = wake.get("lan_ip", "")
     relay = wake.get("relay", "")
-    if brd in _local_broadcasts() or (relay and known.get(relay) == "local") or not relay:
+    if _is_on_local_lan(wake, known) or not relay:
         _send_wol_local(mac, brd, lan_ip)
         return "local LAN"
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+        raise RuntimeError(f"invalid target name {name!r}")
     relay_host = known.get(relay, relay)
-    py = (
-        "import socket, time; "
-        f"m=bytes.fromhex({mac.replace(':', '').replace('-', '')!r}); p=b'\\xff'*6+m*16; "
-        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
-        f"ts=[t for t in ({brd!r},{lan_ip!r}) if t]; "
-        "[([s.sendto(p,(ip,pt)) for ip in ts for pt in (9,7)], time.sleep(0.15)) for _ in range(3)]"
-    )
-    r = execute(relay_host, "python3 -c " + shlex.quote(py), timeout=20)
+    # Fixed, no-shell verb: the relay reads MAC/IP from its own local mesh.json
+    # and restricted leaf keys (weft-remote-gate) can allowlist this single shape.
+    r = execute(relay_host, f"~/.local/bin/wremote wake-lan {name}", timeout=20)
     if r.returncode != 0:
         raise RuntimeError(f"relay {relay} failed: {(r.stderr or r.stdout).strip()[:160]}")
     return f"via {relay}"
+
+
+def cmd_wake_lan(name: str) -> int:
+    """Emit local-LAN WoL magic packets for a single mesh member (relay endpoint)."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+        print(f"wremote wake-lan: invalid member name {name!r}", file=sys.stderr)
+        return 2
+    wake = _wake_info(name)
+    if not wake or not wake.get("mac"):
+        print(f"wremote wake-lan: no wake metadata for {name}", file=sys.stderr)
+        return 1
+    known = members()
+    if not _is_on_local_lan(wake, known):
+        print(f"wremote wake-lan: {name} is not on this host's local LAN", file=sys.stderr)
+        return 1
+    _send_wol_local(wake["mac"], wake.get("broadcast", "255.255.255.255"), wake.get("lan_ip", ""))
+    return 0
 
 
 def _ssh_awake(host: str) -> bool:
     if host == "local":
         return True
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "true"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-    if r.returncode == 255 and SANDBOX_SSH in r.stderr and USER_CONFIG.is_file():
-        cmd[1:1] = ["-F", str(USER_CONFIG)]
+    try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-    return r.returncode == 0
+        if r.returncode == 255 and SANDBOX_SSH in r.stderr and USER_CONFIG.is_file():
+            cmd[1:1] = ["-F", str(USER_CONFIG)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
 
 
 def _extend_wake_lease(host: str, lease: int, full_speed: bool) -> str:
@@ -565,7 +649,7 @@ def wake_one(name: str, host: str, known: dict[str, str], wait: bool,
     if not wake:
         return False, "no WoL/WoWLAN metadata (run `wagent mesh` on owner while awake)"
     try:
-        via = _send_wol(wake, known)
+        via = _send_wol(name, wake, known)
     except RuntimeError as exc:
         return False, str(exc)
     if not wait:
@@ -580,7 +664,7 @@ def wake_one(name: str, host: str, known: dict[str, str], wait: bool,
             return True, f"woke in {elapsed}s ({via})" + (f"; {note}" if note else "")
         if time.monotonic() - last_send >= 8:
             try:
-                _send_wol(wake, known)
+                _send_wol(name, wake, known)
             except RuntimeError:
                 pass
             last_send = time.monotonic()
@@ -609,7 +693,7 @@ def cmd_run(spec: str, command: list[str], timeout: int, as_json: bool,
     if wake:
         known = members()
         for name, host in sorted(targets.items()):
-            ok, msg = wake_one(name, host, known, wait=True, timeout=60, lease=max(180, min(timeout, 1800)),
+            ok, msg = wake_one(name, host, known, wait=True, timeout=60, lease=max(180, timeout + 60),
                                full_speed=full_speed)
             if not as_json:
                 print(f"wake {name}: {msg}", file=sys.stderr)
@@ -720,6 +804,7 @@ def main(argv: list[str]) -> int:
     w.add_argument("--timeout", type=int, default=60)
     w.add_argument("--lease", type=int, default=300)
     w.add_argument("--full-speed", action="store_true")
+    wl = sub.add_parser("wake-lan"); wl.add_argument("target")
     r = sub.add_parser("run"); r.add_argument("targets")
     r.add_argument("--timeout", type=int, default=600); r.add_argument("--json", action="store_true")
     r.add_argument("--wake", action="store_true"); r.add_argument("--full-speed", action="store_true")
@@ -732,6 +817,8 @@ def main(argv: list[str]) -> int:
         return cmd_mesh(a.check)
     if a.action == "wake":
         return cmd_wake(a.targets, wait=not a.no_wait, timeout=a.timeout, lease=a.lease, full_speed=a.full_speed)
+    if a.action == "wake-lan":
+        return cmd_wake_lan(a.target)
     if a.action == "run":
         return cmd_run(a.targets, rest, a.timeout, a.json, wake=a.wake, full_speed=a.full_speed)
     if a.action == "update":
