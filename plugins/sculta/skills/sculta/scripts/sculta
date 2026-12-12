@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Keep npm and its project discovery outside the asset workspace.
+set -euo pipefail
+version=0.4.6
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/weft/sculta"
+entry=node_modules/sculta-3d/bin/sculta.mjs
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)'; then
+    echo "Sculta needs Node.js 18 or newer on PATH." >&2
+    exit 1
+fi
+if [[ ! -f "$cache/$version/$entry" ]]; then
+    (
+        mkdir -p "$cache"
+        cd "$cache"
+        stage=$(mktemp -d install.XXXXXXXX)
+        trap 'rm -rf -- "$stage"' EXIT
+        npm install --prefix "$PWD/$stage" --ignore-scripts --no-audit --no-fund \
+            --no-save --package-lock=false "sculta-3d@$version" >&2
+        [[ $(node "$stage/$entry" --version) == "sculta $version" ]]
+        # Concurrent first runs can race to publish the same validated build.
+        node -e 'require("node:fs").renameSync(...process.argv.slice(1))' "$stage" "$version" 2>/dev/null || [[ -f "$version/$entry" ]]
+    )
+fi
+exec node "$cache/$version/$entry" "$@"

@@ -120,6 +120,7 @@ Plugins use commit-SHA versioning — every push to this repo bumps the version 
 | [`devops`](plugins/devops/) | 8 | Authenticated Firefox control, the research procedure with Reddit, Facebook comment exports, LAN and sudo access, setup wizards, Bottles installs and native game trainers. |
 | [`reverse-tooling`](plugins/reverse-tooling/) | 2 | REA artifact inspection, game internals, and iterative Ghidra analysis. |
 | [`review`](plugins/review/) | 3 | Code quality, security review and security audit, for CLIs without built-ins. |
+| [`sculta`](plugins/sculta/skills/sculta/SKILL.md) | 1 | Parametric 3D assets, mesh inspection, previews and export. The launcher uses Node 18+ and npm on first use. |
 | [`skill-detectors`](plugins/skill-detectors/) | 1 + hooks | Surfaces context-conditional skills automatically — SessionStart emits `SKILL_SIGNAL` markers from disk state, UserPromptSubmit emits `SKILL_SIGNAL_CANDIDATE` markers from chat content. See [Skill detectors](#skill-detectors). |
 | [`skill-management`](plugins/skill-management/) | 1 | The periodic skill audit. |
 | [`universal-modder`](plugins/universal-modder/) | 9 | Game recon, repair, modding, cross-game mechanic ports, asset pipelines and field notes. |

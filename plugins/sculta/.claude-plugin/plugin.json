@@ -1,0 +1,8 @@
+{
+  "name": "sculta",
+  "description": "Parametric 3D modeling with Sculta. Build editable static assets, inspect geometry, render previews and export meshes for games, products and fabrication.",
+  "author": {
+    "name": "unattachedgray",
+    "url": "https://github.com/unattachedgray"
+  }
+}
