@@ -389,10 +389,79 @@ if have brew; then
 fi
 
 # ---------- firmware (fwupd) ----------
+fw_update_ids() {
+    local id rc=0
+    for id in "$@"; do
+        $SUDO fwupdmgr update -y "$id" || rc=$?
+    done
+    return "$rc"
+}
 if have fwupdmgr && [ "$WSL" = 0 ]; then
     head_ firmware
     fwupdmgr refresh --force >/dev/null 2>&1 || true
-    if LC_ALL=C fwupdmgr get-updates >/dev/null 2>&1; then
+    fw_json=$(LC_ALL=C fwupdmgr get-updates --json 2>/dev/null); fw_rc=$?
+    if [ "$fw_rc" -eq 0 ] && [ -n "$fw_json" ] && have python3; then
+        # Parse per-device updates: deduplicate multi-variant LVFS cabs and skip
+        # devices whose last attempt already failed with UEFI efivarfs rejection
+        # (EFI_SECURITY_VIOLATION -> EACCES Permission denied) so one OEM-locked
+        # Secure Boot variable cannot break every updateall run.
+        fw_parsed=$(python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+for dev in data.get("Devices") or []:
+    rels = dev.get("Releases") or []
+    if not rels:
+        continue
+    did = dev.get("DeviceId") or ""
+    dname = dev.get("Name") or "device"
+    cur = dev.get("Version") or "?"
+    seen = []
+    for r in rels:
+        key = (r.get("Name") or r.get("Summary") or "update", r.get("Version") or "?")
+        if key not in seen:
+            seen.append(key)
+    desc = ", ".join(f"{n} ({cur} -> {v})" for n, v in seen)
+    state = dev.get("UpdateState")
+    err = dev.get("UpdateError") or ""
+    blocked = (state in (3, "failed")
+               and ("efivarsfs" in err or "efivarfs" in err)
+               and "Permission denied" in err)
+    kind = "BLOCKED" if blocked else "OK"
+    print(f"{kind}\t{did}\t{dname}\t{desc}\t{err}")
+' <<<"$fw_json")
+        if [ $? -eq 0 ] && [ -n "$fw_parsed" ]; then
+            fw_ids=(); fw_blocked=0
+            while IFS=$'\t' read -r kind did dname desc err; do
+                [ -n "$kind" ] || continue
+                if [ "$kind" = "BLOCKED" ]; then
+                    echo "  ${YLW}$dname: $desc — skipped (UEFI rejected efivarfs write: Permission denied)${RST}"
+                    echo "    ${DIM}Needs a BIOS update or Secure Boot key reset in BIOS; or add DisabledDevices=$did to /etc/fwupd/fwupd.conf${RST}"
+                    SKIPPED+=("firmware ($dname blocked by UEFI)")
+                    fw_blocked=1
+                else
+                    echo "  $dname: $desc"
+                    [ -n "$did" ] && fw_ids+=("$did")
+                fi
+            done <<<"$fw_parsed"
+            if [ ${#fw_ids[@]} -gt 0 ]; then
+                # A BIOS flash is not a package upgrade: one of the two questions.
+                if [ "$fw_blocked" = 1 ]; then
+                    if [ ${#fw_ids[@]} -eq 1 ]; then
+                        big firmware "apply the firmware update(s) above (fwupdmgr update)" "$PRE_FW" $SUDO fwupdmgr update -y "${fw_ids[0]}"
+                    else
+                        big firmware "apply the firmware update(s) above (fwupdmgr update)" "$PRE_FW" fw_update_ids "${fw_ids[@]}"
+                    fi
+                else
+                    big firmware "apply the firmware update(s) above (fwupdmgr update)" "$PRE_FW" $SUDO fwupdmgr update -y
+                fi
+            fi
+        else
+            note "firmware: no updates"
+        fi
+    elif LC_ALL=C fwupdmgr get-updates >/dev/null 2>&1; then
         LC_ALL=C fwupdmgr get-updates 2>/dev/null | grep -B1 'New version' \
             | grep -v -- '^--' | sed -E 's/^[[:space:]│├└─]+//; s/^/  /'
         # A BIOS flash is not a package upgrade: one of the two questions.
