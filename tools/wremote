@@ -2,6 +2,7 @@
 """wremote — do things on fleet machines from any fleet machine.
 
   wagent mesh [--check]                  make every member able to ssh every other
+  wagent wake <targets> [opts]           wake sleeping member(s) via WoL/WoWLAN (relayed if off-LAN)
   wagent run <targets> [opts] -- CMD     run a command on one, several, or all machines
   wagent update [targets] [-n]           run updateall everywhere; password steps open a window
   wagent vault-heal                      re-enrol this leaf's vault token if it was rejected
@@ -220,11 +221,54 @@ fi
 ip=$(tailscale ip -4 2>/dev/null | head -1)
 hk=$(cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $1" "$2}')
 python3 - "$ip" "$hk" "$created" <<'PY'
-import json, os, socket, sys, getpass
+import getpass, json, os, re, shutil, socket, subprocess, sys
+
+def lan_info():
+    try:
+        route = subprocess.check_output(["ip", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return {}
+    dev = ""
+    for line in route.splitlines():
+        m = re.search(r"\bdev\s+(\S+)", line)
+        if m and not m.group(1).startswith(("tailscale", "tun", "wg", "lo")):
+            dev = m.group(1)
+            break
+    if not dev:
+        return {}
+    try:
+        mac = open(f"/sys/class/net/{dev}/address").read().strip()
+        addr_out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", dev], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return {}
+    m_ip = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/\d+(?:.*\bbrd\s+(\d+\.\d+\.\d+\.\d+))?", addr_out)
+    if not m_ip or not re.fullmatch(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac):
+        return {}
+    lan_ip = m_ip.group(1)
+    brd = m_ip.group(2) or (lan_ip.rsplit(".", 1)[0] + ".255")
+    capable = False
+    if shutil.which("iw") and os.path.isdir(f"/sys/class/net/{dev}/wireless"):
+        try:
+            phy = os.path.basename(os.readlink(f"/sys/class/net/{dev}/phy80211"))
+            wow = subprocess.check_output(["iw", phy, "wowlan", "show"], text=True, stderr=subprocess.DEVNULL)
+            if "enabled" in wow.lower() and "disabled" not in wow.lower():
+                capable = True
+        except Exception:
+            pass
+    elif shutil.which("ethtool"):
+        try:
+            eth = subprocess.check_output(["ethtool", dev], text=True, stderr=subprocess.DEVNULL)
+            m_wol = re.search(r"^\s*Wake-on:\s*(\S+)", eth, re.M)
+            if m_wol and "g" in m_wol.group(1):
+                capable = True
+        except Exception:
+            pass
+    return {"dev": dev, "mac": mac, "lan_ip": lan_ip, "broadcast": brd, "capable": capable}
+
 pub = open(os.path.expanduser("~/.ssh/id_ed25519.pub")).read().split()
 print(json.dumps({"hostname": socket.gethostname(), "user": getpass.getuser(), "ip": sys.argv[1],
                   "host_key": sys.argv[2], "pubkey": pub[0] + " " + pub[1],
-                  "created_key": sys.argv[3] == "1"}))
+                  "created_key": sys.argv[3] == "1", "lan": lan_info()}))
 PY
 """
 
@@ -300,14 +344,54 @@ def render_known_hosts(me: str, state: dict) -> str:
                    if name != me and m.get("ip") and m.get("host_key"))
 
 
+def wake_entry_for(name: str, state: dict) -> dict | None:
+    """Build wake metadata for a WoL/WoWLAN-capable member, picking a same-LAN relay."""
+    fleet_machines = read_json(FLEET).get("machines") or {}
+    override = None
+    for meta in fleet_machines.values():
+        if isinstance(meta, dict) and meta.get("host") == name and isinstance(meta.get("wake"), dict):
+            override = dict(meta["wake"])
+            break
+    lan = (state.get(name) or {}).get("lan") or {}
+    if not override and not (lan.get("capable") and lan.get("mac")):
+        return None
+    entry = {
+        "mac": (override or {}).get("mac") or lan.get("mac", ""),
+        "lan_ip": (override or {}).get("lan_ip") or lan.get("lan_ip", ""),
+        "broadcast": (override or {}).get("broadcast") or lan.get("broadcast", ""),
+    }
+    if not entry["mac"]:
+        return None
+    relay = (override or {}).get("relay")
+    if not relay:
+        # Prefer the owner host when it shares the member's LAN broadcast subnet.
+        owner = owner_name()
+        owner_brd = ((state.get(owner) or {}).get("lan") or {}).get("broadcast")
+        if owner != name and owner_brd and owner_brd == entry["broadcast"]:
+            relay = owner
+        else:
+            for other, ometa in sorted(state.items()):
+                if other != name and ((ometa.get("lan") or {}).get("broadcast") == entry["broadcast"]):
+                    relay = other
+                    break
+    if relay:
+        entry["relay"] = relay
+    return entry
+
+
 def payload_for(me: str, state: dict) -> dict:
+    mesh_members = {}
+    for n, m in sorted(state.items()):
+        row = {"ip": m.get("ip", ""), "user": m.get("user", ""),
+               "vault": vault_names().get(n, "")}
+        wake = wake_entry_for(n, state)
+        if wake:
+            row["wake"] = wake
+        mesh_members[n] = row
     return {"conf": render_conf(me, state), "known_hosts": render_known_hosts(me, state),
             "include": INCLUDE, "begin": BEGIN, "end": END,
             "keys": {n: m["pubkey"] for n, m in state.items() if n != me and m.get("pubkey")},
-            "mesh": {"version": 1, "self": me, "owner": owner_name(),
-                     "members": {n: {"ip": m.get("ip", ""), "user": m.get("user", ""),
-                                     "vault": vault_names().get(n, "")}
-                                 for n, m in sorted(state.items())}}}
+            "mesh": {"version": 1, "self": me, "owner": owner_name(), "members": mesh_members}}
 
 
 def cmd_mesh(check: bool) -> int:
@@ -386,14 +470,152 @@ def verify_mesh(reachable: dict[str, str]) -> int:
     return 1 if bad else 0
 
 
+# ---------------------------------------------------------------- wake
+
+def _wake_info(name: str) -> dict | None:
+    mesh = read_json(MESH)
+    row = (mesh.get("members") or {}).get(name) or {}
+    if isinstance(row.get("wake"), dict) and row["wake"].get("mac"):
+        return row["wake"]
+    state = read_json(MESH_STATE)
+    if state:
+        return wake_entry_for(name, state)
+    return None
+
+
+def _local_broadcasts() -> set[str]:
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
+        return set(re.findall(r"\bbrd\s+(\d+\.\d+\.\d+\.\d+)", out))
+    except Exception:
+        return set()
+
+
+def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
+    import socket as _sock
+    raw_mac = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    pkt = b"\xff" * 6 + raw_mac * 16
+    targets = []
+    for ip in (broadcast, lan_ip):
+        if ip and ip not in targets:
+            targets.append(ip)
+    with _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM) as s:
+        s.setsockopt(_sock.SOL_SOCKET, _sock.SO_BROADCAST, 1)
+        for _ in range(3):
+            for ip in targets:
+                for port in (9, 7):
+                    try:
+                        s.sendto(pkt, (ip, port))
+                    except OSError:
+                        pass
+            time.sleep(0.15)
+
+
+def _send_wol(wake: dict, known: dict[str, str]) -> str:
+    mac = wake["mac"]
+    brd = wake.get("broadcast", "255.255.255.255")
+    lan_ip = wake.get("lan_ip", "")
+    relay = wake.get("relay", "")
+    if brd in _local_broadcasts() or (relay and known.get(relay) == "local") or not relay:
+        _send_wol_local(mac, brd, lan_ip)
+        return "local LAN"
+    relay_host = known.get(relay, relay)
+    py = (
+        "import socket, time; "
+        f"m=bytes.fromhex({mac.replace(':', '').replace('-', '')!r}); p=b'\\xff'*6+m*16; "
+        "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
+        f"ts=[t for t in ({brd!r},{lan_ip!r}) if t]; "
+        "[([s.sendto(p,(ip,pt)) for ip in ts for pt in (9,7)], time.sleep(0.15)) for _ in range(3)]"
+    )
+    r = execute(relay_host, "python3 -c " + shlex.quote(py), timeout=20)
+    if r.returncode != 0:
+        raise RuntimeError(f"relay {relay} failed: {(r.stderr or r.stdout).strip()[:160]}")
+    return f"via {relay}"
+
+
+def _ssh_awake(host: str) -> bool:
+    if host == "local":
+        return True
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "true"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+    if r.returncode == 255 and SANDBOX_SSH in r.stderr and USER_CONFIG.is_file():
+        cmd[1:1] = ["-F", str(USER_CONFIG)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+    return r.returncode == 0
+
+
+def _extend_wake_lease(host: str, lease: int, full_speed: bool) -> str:
+    if lease <= 0 and not full_speed:
+        return ""
+    sec = max(60, lease)
+    flag = " --full-speed" if full_speed else ""
+    script = f"if command -v clamshell-wake-guard >/dev/null 2>&1; then clamshell-wake-guard hold {sec}{flag}; fi"
+    r = execute(host, PATH_PREFIX + script, timeout=15)
+    return r.stdout.strip()
+
+
+def wake_one(name: str, host: str, known: dict[str, str], wait: bool,
+             timeout: int, lease: int, full_speed: bool) -> tuple[bool, str]:
+    if host == "local":
+        return True, "local (already awake)"
+    if _ssh_awake(host):
+        note = _extend_wake_lease(host, lease, full_speed)
+        return True, "already awake" + (f" ({note})" if note else "")
+    wake = _wake_info(name)
+    if not wake:
+        return False, "no WoL/WoWLAN metadata (run `wagent mesh` on owner while awake)"
+    try:
+        via = _send_wol(wake, known)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if not wait:
+        return True, f"magic packet sent ({via})"
+    start = time.monotonic()
+    last_send = start
+    while time.monotonic() - start < timeout:
+        time.sleep(2)
+        if _ssh_awake(host):
+            elapsed = round(time.monotonic() - start, 1)
+            note = _extend_wake_lease(host, lease, full_speed)
+            return True, f"woke in {elapsed}s ({via})" + (f"; {note}" if note else "")
+        if time.monotonic() - last_send >= 8:
+            try:
+                _send_wol(wake, known)
+            except RuntimeError:
+                pass
+            last_send = time.monotonic()
+    return False, f"timed out after {timeout}s ({via})"
+
+
+def cmd_wake(spec: str, wait: bool, timeout: int, lease: int, full_speed: bool) -> int:
+    known = members()
+    targets = resolve(spec)
+    rc = 0
+    for name, host in sorted(targets.items()):
+        ok, msg = wake_one(name, host, known, wait=wait, timeout=timeout, lease=lease, full_speed=full_speed)
+        print(f"  {name:<12} {msg}")
+        if not ok:
+            rc = 1
+    return rc
+
+
 # ---------------------------------------------------------------- run / update
 
-def cmd_run(spec: str, command: list[str], timeout: int, as_json: bool) -> int:
+def cmd_run(spec: str, command: list[str], timeout: int, as_json: bool,
+            wake: bool = False, full_speed: bool = False) -> int:
     if not command:
         sys.exit("wremote: nothing to run — put the command after `--`")
+    targets = resolve(spec)
+    if wake:
+        known = members()
+        for name, host in sorted(targets.items()):
+            ok, msg = wake_one(name, host, known, wait=True, timeout=60, lease=max(180, min(timeout, 1800)),
+                               full_speed=full_speed)
+            if not as_json:
+                print(f"wake {name}: {msg}", file=sys.stderr)
     # One argument is a shell string ("df -h | tail -1"); several are argv, quoted as given.
     text = command[0] if len(command) == 1 else " ".join(shlex.quote(c) for c in command)
-    results = fan_out(resolve(spec), PATH_PREFIX + text, timeout)
+    results = fan_out(targets, PATH_PREFIX + text, timeout)
     if as_json:
         print(json.dumps(results, indent=2))
         return 0 if all(r["exit"] == 0 for r in results.values()) else 1
@@ -493,8 +715,14 @@ def main(argv: list[str]) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="action", required=True)
     m = sub.add_parser("mesh"); m.add_argument("--check", action="store_true")
+    w = sub.add_parser("wake"); w.add_argument("targets")
+    w.add_argument("--no-wait", action="store_true")
+    w.add_argument("--timeout", type=int, default=60)
+    w.add_argument("--lease", type=int, default=300)
+    w.add_argument("--full-speed", action="store_true")
     r = sub.add_parser("run"); r.add_argument("targets")
     r.add_argument("--timeout", type=int, default=600); r.add_argument("--json", action="store_true")
+    r.add_argument("--wake", action="store_true"); r.add_argument("--full-speed", action="store_true")
     u = sub.add_parser("update"); u.add_argument("targets", nargs="?"); u.add_argument("-n", "--dry-run", action="store_true")
     v = sub.add_parser("vault-heal"); v.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
@@ -502,8 +730,10 @@ def main(argv: list[str]) -> int:
         return cmd_vault_heal(a.quiet)
     if a.action == "mesh":
         return cmd_mesh(a.check)
+    if a.action == "wake":
+        return cmd_wake(a.targets, wait=not a.no_wait, timeout=a.timeout, lease=a.lease, full_speed=a.full_speed)
     if a.action == "run":
-        return cmd_run(a.targets, rest, a.timeout, a.json)
+        return cmd_run(a.targets, rest, a.timeout, a.json, wake=a.wake, full_speed=a.full_speed)
     if a.action == "update":
         return cmd_update(a.targets, a.dry_run)
     return 2

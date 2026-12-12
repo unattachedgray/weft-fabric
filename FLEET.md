@@ -243,8 +243,8 @@ Symlinked into `~/.local/bin` by `agentsync`.
 
 | Tool | Runs where | Does |
 |---|---|---|
-| `wagent` | any machine | the public Weft Fabric interface: setup, status, sync, enroll, check, discover, doctor, mesh, run, update, vault-heal |
-| `wremote` | any member | behind `wagent mesh / run / update / vault-heal` (see *Doing things remotely* below) |
+| `wagent` | any machine | the public Weft Fabric interface: setup, status, sync, enroll, check, discover, doctor, mesh, wake, run, update, vault-heal |
+| `wremote` | any member | behind `wagent mesh / wake / run / update / vault-heal` (see *Doing things remotely* below) |
 | `wsecret` | any machine | scoped secret registrar; hidden prompt, mode-0600 scope files, `wsecret run <scope> -- cmd` injects one scope into one child |
 | `wtask` | any machine | shared task list. Runs locally if the weft repo is present, else tunnels to the owner host over ssh |
 | `wnote`, `wrecall` | any machine | bank to / recall from the vault wiki. Symlinks to `wtask`, which dispatches on its invoked name: same local-else-ssh rule, stdin passes through. Leaf **writes** ride the SSH trust, not the leaf's read-only vault token (owner decision, 2026-09-17) |
@@ -288,7 +288,13 @@ still works. Re-run `wagent mesh` by hand to refresh it.
 
 With the mesh in place, from **any** member:
 
-- `wagent run <all|a,b> -- CMD` — one argument is a shell string, several are argv.
+- `wagent wake <who> [--no-wait] [--timeout 60] [--lease 300] [--full-speed]` —
+  sends WoL/WoWLAN magic packets to sleeping mesh members (directly if on the
+  same LAN, or relayed over SSH through a same-LAN mesh peer such as the owner
+  host), waits for SSH, and optionally extends a remote wake lease / closed-lid
+  GPU boost via `clamshell-wake-guard`.
+- `wagent run <all|a,b> [--wake] [--full-speed] -- CMD` — one argument is a shell string, several are argv.
+  With `--wake`, wakes sleeping target(s) first before running the command.
   Prints per-member output and exit codes; an offline member is reported as
   offline (tailnet last-seen), not as a timeout.
 - `wagent update [who] [-n]` — `updateall -b` everywhere. A member whose sudo

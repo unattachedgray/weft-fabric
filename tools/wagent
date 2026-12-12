@@ -12,7 +12,8 @@
   wagent version [--json]      product version, protocol, and exact build
 
   wagent mesh [--check]        let every member ssh every other (owner host)
-  wagent run <who> -- CMD      run a command on members (`all` or a,b,c)
+  wagent wake <who> [opts]     wake sleeping member(s) via WoL/WoWLAN (relayed via LAN peer)
+  wagent run <who> -- CMD      run a command on members (`all` or a,b,c; add --wake to wake first)
   wagent update [who] [-n]     updateall everywhere; password steps get a window
   wagent vault-heal            re-enrol this leaf's vault token if it was rejected
 
@@ -109,7 +110,7 @@ def main() -> int:
         return rc
     if action in ("enroll", "check", "discover"):
         return run([str(WMACHINE), action, *args])
-    if action in ("mesh", "run", "update", "vault-heal"):
+    if action in ("mesh", "wake", "run", "update", "vault-heal"):
         return run([str(WREMOTE), action, *args])
     if action == "secrets":
         return run([str(WSECRET), *args])
