@@ -93,6 +93,9 @@ Boot stalls and early-boot errors on modern Wayland / rolling desktops:
 | `intel_lpmd.service` enabled on pre-Meteor-Lake CPUs with no platform XML (falls back to `<Mode>-1</Mode>` no-op while logging `sched_itmt_enabled` errors) | Disable `intel_lpmd.service` |
 | `nvidia-powerd.service` failing startup on OEM BIOS lacking JPAC/DC tables (`CRITICAL! JpacCore::startUp() failed` + continuous error spam and idle CPU burn) | Disable `nvidia-powerd.service` and confirm GPU still enters fine-grained Runtime D3cold (`suspended`, Video Memory `Off`) |
 | Unbounded pacman cache or unchecked btrfs on rolling installs | Enable `paccache.timer` and `btrfs-scrub@-.timer` |
+| Laptop needs silent `s2idle` sleep by default but on-demand remote wake over Wi-Fi (Intel `iwlwifi` / CNVi) | Arm `iw phy0 wowlan enable magic-packet`, PCI `power/wakeup=enabled`, ACPI `CNVW` wakeup, and NM `wifi.wake-on-wlan=8` via a boot/resume oneshot unit; verify sub-second resume with `0000:00:14.3/power/wakeup_active_count` vs an RTC fallback alarm |
+| Closed-lid laptop immediately re-suspends after remote wake on KDE Plasma 6, or overheats under GPU load while shut | On `PrepareForSleep(false)` with lid closed, inhibit PowerDevil (`PolicyAgent.AddInhibition`) + `systemd-inhibit` only while real SSH child processes, leases, or inference jobs are active (ignore idle `-N` SSH tunnels); pair with a UPower `LidIsClosed` daemon applying `nvidia-smi -pl` + `-lgc` + `power-saver` while closed, lifting on open or timed `--full-speed` boost with an `82°C` thermal ceiling |
+| KDE Plasma 6 PowerDevil config edits via `kwriteconfig6` do not take effect after `reparseConfiguration` alone | Call `qdbus6 org.kde.Solid.PowerManagement /org/kde/Solid/PowerManagement loadProfile true` after `reparseConfiguration`, and read back `HandleButtonEvents.lidAction` (`0`=NoAction, `1`=Sleep, `64`=TurnOffScreen without locking) |
 
 ## Package and kernel sprawl
 

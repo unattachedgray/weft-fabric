@@ -305,6 +305,51 @@ With the mesh in place, from **any** member:
 Remote agent dispatch (starting claude/codex tasks on another member) was
 built and deliberately withdrawn on 2026-10-13; it is not part of the fabric.
 
+### Waking a sleeping leaf on call (WoL / WoWLAN)
+
+A laptop leaf can sleep silently with its lid closed and still serve fabric
+calls on demand when its NIC supports Wake-on-LAN or Wake-on-WLAN (`s2idle` +
+`magic-packet`):
+
+1. **Discovery (`wagent mesh`):** when collecting from each reachable member,
+   `wremote` inspects the default-route LAN interface for an active WoWLAN
+   (`iw <phy> wowlan show`) or Ethernet WoL (`ethtool`) flag and records its
+   MAC, LAN IP, and broadcast address. When another mesh member shares that
+   broadcast subnet (preferring the owner host), `wagent mesh` assigns it as
+   the `relay` and writes the `wake` block into every member's
+   `~/.config/agents/mesh.json`. Hosts can also override `wake` explicitly in
+   `fleet.json`.
+2. **Calling (`wagent wake` / `wagent run --wake`):**
+   - On the same LAN subnet (or on the `relay` host itself): sends UDP magic
+     packets directly to the member's broadcast and LAN IP (ports 9 and 7).
+   - From an off-LAN Tailscale peer: SSHes to `relay` to emit the LAN magic
+     packets, then polls the target directly over Tailscale SSH until it
+     answers.
+   - Once reachable, if `clamshell-wake-guard` is installed on the target,
+     `wremote` calls `clamshell-wake-guard hold <lease> [--full-speed]` to keep
+     it awake for the job and optionally lift closed-lid thermal throttling.
+3. **Machine-local laptop companion services (not synced by the repo):**
+   - **Persistent WoWLAN:** enable `iw phy0 wowlan enable magic-packet`, PCI
+     `power/wakeup=enabled`, ACPI wakeup device (`CNVW`), and NetworkManager
+     `wifi.wake-on-wlan=8` via a boot/resume oneshot unit.
+   - **Closed-lid wake guard (`clamshell-wake-guard.service`):** KDE PowerDevil
+     checks `isLidClosed()` on resume and immediately re-suspends when
+     `LidAction=Sleep`. The user guard listens for `PrepareForSleep(false)` on
+     the system D-Bus, inhibits PowerDevil (`PolicyAgent.AddInhibition`) and
+     `systemd-inhibit` for an arrival window plus active work (checking
+     `sshd-session` child processes so idle `-N` tunnels do not pin the box
+     awake, plus wake leases and active AMM jobs), then re-suspends after idle
+     cooldown. Opening the lid releases the guard immediately.
+   - **Closed-lid thermal throttle:** a root daemon watching UPower
+     `LidIsClosed` caps the discrete GPU (power limit + max graphics clock) and
+     switches to `power-saver` while the lid is shut, restoring full speed when
+     opened or during an explicit `--full-speed` boost lease (with a thermal
+     ceiling backstop).
+
+A member whose SSH key to the `relay` host is restricted by a hand-placed
+forced command cannot relay magic packets through that host; peers with normal
+mesh SSH to the relay can wake directly or via relay.
+
 ### Vault tokens survive a sleeping leaf
 
 The owner's `wtoken rotate-due` can only reach machines that are awake. Since
@@ -366,6 +411,8 @@ names and modes on read-back. `--replace` is the explicit overwrite gate.
 | Timer never fires on a WSL box | `Linger=no`, so user timers only run while WSL is up | Keep WSL running (a Windows scheduled task at boot), or accept best-effort |
 | A machine shows online in Tailscale but ssh is refused | On WSL the tailnet node is the *Windows* host; WSL can be down while the node is up | Start WSL. A refused `:22` there means WSL is down, not the machine |
 | `tailscale status` returns `Peer: null` | A logged-out tailscaled. A WSL box sees two CLIs and the wrong one answers | `wmachine` picks one whose `BackendState == Running`; check yours the same way |
+| `wagent wake <host>` reports `no WoL/WoWLAN metadata` | Host was offline or had WoL/WoWLAN disabled during the last `wagent mesh` | Enable WoL/WoWLAN on the host, then re-run `wagent mesh` on the owner host while it is awake |
+| A closed laptop wakes on WoWLAN then falls back asleep within seconds | KDE PowerDevil's closed-lid resume guard re-suspends when `LidAction=Sleep` | Run a user `PrepareForSleep(false)` guard (`clamshell-wake-guard`) that acquires PowerDevil + `systemd` sleep inhibition during active work |
 
 ---
 
