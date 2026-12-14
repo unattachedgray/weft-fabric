@@ -43,22 +43,23 @@ scripts/panel detect                       # prompt on stdin
 # env: PANEL_MEMBERS PANEL_TIMEOUT PANEL_KIND PANEL_TARGET PANEL_*_MODEL
 ```
 
-Always set `PANEL_KIND` and `PANEL_TARGET`. Default members are `agy codex grok`. The owner brought Antigravity back on 2026-11-20 (Gemini 4 Neon). Cursor is barred since 2026-09-20 and stays callable only by explicit `PANEL_MEMBERS`. Write the prompt to point at real paths, e.g. *"Audit `~/dev/weft-fabric` on disk. Report what you find, with evidence."* A prompt that must reach Grok has to carry its content or use paths outside `/tmp`, because Grok's sandbox has a private `/tmp`.
+Always set `PANEL_KIND` and `PANEL_TARGET`. Default members are `agy codex grok` and default `PANEL_TIMEOUT` is `900`s (15 minutes; `panel` enforces a 300s floor unless `PANEL_ALLOW_SHORT_TIMEOUT=1` is set so deep reasoning CLIs — e.g. `grok-4.7`, measured at 579s on a 4-file audit — never get cut off mid-audit). The owner brought Antigravity back on 2026-11-20 (Gemini 4 Neon). Cursor is barred since 2026-09-20 and stays callable only by explicit `PANEL_MEMBERS`. Write the prompt to point at real paths, e.g. *"Audit `~/dev/weft-fabric` on disk. Report what you find, with evidence."* A prompt that must reach Grok has to carry its content or use paths outside `/tmp`, because Grok's sandbox has a private `/tmp`.
 
 | CLI | Command | Extract |
 |---|---|---|
-| `claude` | `claude -p --permission-mode plan --output-format json` | `.result` |
-| `codex` | `codex exec --sandbox read-only --skip-git-repo-check --output-schema S -o F` | `F` |
-| `agy` | `agy --output-format stream-json --dangerously-skip-permissions --json-schema S -p` | last `.result.response` |
+| `claude` | `claude -p --permission-mode plan --disallowedTools Agent --disable-slash-commands --no-session-persistence --json-schema S --output-format json` | `.structured_output // .result` |
+| `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --disable multi_agent --disable multi_agent_v2 --output-schema S -o F` | `F` |
+| `agy` | `agy --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --print-timeout Ts --json-schema S -p` | last `.result.response` |
 | `cursor-agent` | `cursor-agent -p --trust --mode ask --output-format json` | `.result` |
-| `grok` | `bwrap --ro-bind / / … --bind ~/.grok ~/.grok grok -p … --output-format json` | `.text` |
+| `grok` | `bwrap --ro-bind / / … --bind ~/.grok ~/.grok grok --always-approve --no-subagents --no-memory --json-schema S -p … --output-format json` | `.structured_output // .text` |
 
 Traps, each of which cost a failure:
 
-- `codex exec` hangs on an open inherited stdin: `</dev/null` is mandatory.
+- `codex exec` hangs on an open inherited stdin: `</dev/null` is mandatory. Its `multi_agent` feature is on by default, so pass `--ephemeral --disable multi_agent --disable multi_agent_v2` to keep reviews single-pass.
 - `codex --output-schema` needs a strict schema (`scripts/schema-strict.json`): `additionalProperties: false` at every level, every property required.
-- `grok --permission-mode plan` does not block writes. Read-only comes from the bubblewrap.
-- `agy` flags must precede `-p`. `--mode plan` is unusable headless; check for an empty body. `--json-schema` binds only under `stream-json`.
+- `claude -p --permission-mode plan` can spawn background subagents via `Agent`, burning 800s+ and emitting a premature "still running" reply before timeout: `--disallowedTools Agent --disable-slash-commands --no-session-persistence --json-schema` keeps it in one bounded pass.
+- `grok --permission-mode plan` does not block writes, and `--permission-mode dontAsk` silently denies read-only shell commands (`git`, `rg`). Read-only comes from bubblewrap (`--ro-bind / /`), so pass `--always-approve --no-subagents --no-memory --json-schema` inside `bwrap` and keep `PANEL_TIMEOUT` >= 900s (`grok-4.7` streams deep reasoning for ~10 min on multi-file audits).
+- `agy` flags must precede `-p`. `--mode plan` is unusable headless; check for an empty body. `--json-schema` binds only under `stream-json`. Pass `--disable-slash-commands` and `--print-timeout` matching `PANEL_TIMEOUT`.
 - `cursor-agent -p` needs `--trust`, and it alone can write with no permission flag.
 
 ## How it is invoked

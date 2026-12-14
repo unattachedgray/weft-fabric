@@ -15,7 +15,9 @@
 # and drop a two-line shim wherever the host's hook mechanism wants one.
 #
 # env: PANEL_MEMBERS PANEL_TIMEOUT PANEL_KIND PANEL_TARGET PANEL_LEDGER_DIR
-#      PANEL_AGY_MODEL PANEL_CURSOR_MODEL PANEL_STALE_HOURS REVIEW_DETECTOR_MODE
+#      PANEL_AGY_MODEL PANEL_AGY_EFFORT PANEL_CODEX_MODEL PANEL_CODEX_EFFORT
+#      PANEL_GROK_MODEL PANEL_GROK_EFFORT PANEL_CLAUDE_EFFORT PANEL_CURSOR_MODEL
+#      PANEL_STALE_HOURS REVIEW_DETECTOR_MODE
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEDGER_DIR="${PANEL_LEDGER_DIR:-$HOME/.claude-skills-panel}"; mkdir -p "$LEDGER_DIR"
@@ -33,16 +35,23 @@ cmd_run() {
   # review, normalise to one JSON array, surface disagreement.
   #
   #   usage: panel.sh <prompt-file> [outdir]
-  #   env:   PANEL_TIMEOUT (default 300), PANEL_MEMBERS (default "agy codex grok")
+  #   env:   PANEL_TIMEOUT (default 900), PANEL_MEMBERS (default "agy codex grok")
   #   (2026-11-20: owner brought Antigravity back, on Gemini 4 Neon; it was out from
-  #   2026-10-22. Cursor is barred since 2026-09-20.)
+  #   2026-10-22. Cursor is barred since 2026-09-20. 2026-12-14: raised default timeout
+  #   to 900s (300s floor) and disabled nested subagent spawning + interactive prompts
+  #   so deep reasoning reviewers like grok-4.7 (measured 579s on a 4-file audit) and
+  #   claude/codex/agy do not time out mid-audit.)
   #
-  # Verified 2026-08-08 on: claude 2.1.226, codex-cli 0.147.0, agy 1.1.11,
-  # cursor-agent 2026.08.04. Every flag below was arrived at by hitting the failure.
+  # Verified 2026-12-14 on: claude, codex, agy, grok. Every flag below was arrived at by hitting the failure.
 
   PROMPT_FILE="${1:?usage: panel.sh <prompt-file> [outdir]}"
   OUT="${2:-$(mktemp -d -t panel-XXXX)}"; mkdir -p "$OUT"
-  TIMEOUT="${PANEL_TIMEOUT:-300}"
+  TIMEOUT="${PANEL_TIMEOUT:-900}"
+  # Floor below 300s starves reasoning reviewers (grok-4.7, claude) on multi-file audits.
+  if [ "$TIMEOUT" -lt 300 ] 2>/dev/null && [ -z "${PANEL_ALLOW_SHORT_TIMEOUT:-}" ]; then
+    echo "panel: raising PANEL_TIMEOUT=${TIMEOUT}s to 300s minimum (set PANEL_ALLOW_SHORT_TIMEOUT=1 to override)" >&2
+    TIMEOUT=300
+  fi
   MEMBERS="${PANEL_MEMBERS:-agy codex grok}"
 
   # MODEL SELECTION. Each CLI defaults to its own house architecture — codex to
@@ -61,36 +70,63 @@ cmd_run() {
   #     window on Cursor's quota instead of the Claude subscription's.
   # Whatever is used is recorded in the ledger, so a panel can never silently
   # become one architecture wearing three hats.
-  PANEL_AGY_MODEL="${PANEL_AGY_MODEL:-}"        # empty = agy's own default (Gemini)
-  PANEL_CURSOR_MODEL="${PANEL_CURSOR_MODEL:-}"  # empty = cursor's own default (Composer)
+  PANEL_AGY_MODEL="${PANEL_AGY_MODEL:-}"          # empty = agy's own default (Gemini)
+  PANEL_AGY_EFFORT="${PANEL_AGY_EFFORT:-}"        # optional --effort override
+  PANEL_CODEX_MODEL="${PANEL_CODEX_MODEL:-}"      # empty = codex's own default
+  PANEL_CODEX_EFFORT="${PANEL_CODEX_EFFORT:-}"    # optional model_reasoning_effort override
+  PANEL_GROK_MODEL="${PANEL_GROK_MODEL:-}"        # empty = grok's own default
+  PANEL_GROK_EFFORT="${PANEL_GROK_EFFORT:-}"      # optional --reasoning-effort override
+  PANEL_CLAUDE_EFFORT="${PANEL_CLAUDE_EFFORT:-}"  # optional --effort override
+  PANEL_CURSOR_MODEL="${PANEL_CURSOR_MODEL:-}"    # empty = cursor's own default (Composer)
   HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   SCHEMA="$HERE/schema-strict.json"   # OpenAI strict: additionalProperties:false + all props required
+  SCHEMA_JSON="$(cat "$SCHEMA")"
 
   PROMPT="$(cat "$PROMPT_FILE")
 
+  Work directly in this single review pass; do not spawn background subagents.
   Respond with ONLY a JSON object matching:
   {\"verdict\":\"agree\"|\"disagree\"|\"partial\",\"confidence\":0-1,
    \"findings\":[{\"severity\":\"high\"|\"medium\"|\"low\",\"claim\":\"...\",\"evidence\":\"...\"}],
-   \"missed\":\"what the original analysis did not consider\"}"
+   \"missed\":\"what the original analysis did not consider\"}
+  (For standalone audits with no prior analysis, use verdict \"partial\" and list blind spots or unverified areas in \"missed\".)"
 
   run() {
     local name="$1" t0=$SECONDS rc
     # GOTCHA (all): codex exec blocks forever on an open inherited stdin
     # ("Reading additional input from stdin..."). </dev/null is mandatory.
+    # GOTCHA (claude, 2026-12-14): in -p plan mode Claude can spawn background subagents
+    # via Agent, burning 800s+ and emitting a premature "still running" reply before
+    # hitting timeout. --disallowedTools Agent --disable-slash-commands --no-session-persistence
+    # --json-schema keeps it bounded in one clean pass.
+    # GOTCHA (codex, 2026-12-14): multi_agent feature is enabled by default; disable it
+    # and run --ephemeral so reviews stay single-pass and never spawn nested workers.
+    # GOTCHA (grok, 2026-12-14): --permission-mode dontAsk silently denies read-only shell
+    # tools (git/rg), whereas --always-approve inside ro bwrap lets read-only inspection
+    # run while the kernel ro-bind blocks all writes. --no-subagents --no-memory --json-schema
+    # prevent fan-out and schema hesitation.
     case "$name" in
-      claude) timeout "$TIMEOUT" claude -p --permission-mode plan --output-format json \
-                "$PROMPT" ;;
+      claude) timeout -k 15 "$TIMEOUT" claude -p --permission-mode plan \
+                --disallowedTools Agent --disable-slash-commands --no-session-persistence \
+                ${PANEL_CLAUDE_EFFORT:+--effort "$PANEL_CLAUDE_EFFORT"} \
+                --json-schema "$SCHEMA_JSON" \
+                --output-format json "$PROMPT" ;;
       # --output-schema needs an OpenAI *strict* schema (additionalProperties:false at
       # every level, every property listed in required) or you get a 400 + turn.failed.
-      codex)  timeout "$TIMEOUT" codex exec --sandbox read-only --skip-git-repo-check \
+      codex)  timeout -k 15 "$TIMEOUT" codex exec --sandbox read-only --skip-git-repo-check \
+                --ephemeral --disable multi_agent --disable multi_agent_v2 \
+                ${PANEL_CODEX_MODEL:+--model "$PANEL_CODEX_MODEL"} \
+                ${PANEL_CODEX_EFFORT:+-c "model_reasoning_effort=\"$PANEL_CODEX_EFFORT\""} \
                 --output-schema "$SCHEMA" -o "$OUT/$name.txt" "$PROMPT" ;;
       # GOTCHA: agy uses Go flag parsing — flags MUST precede -p and the prompt is -p's
       # value, else `agy -p --mode plan "..."` silently makes "--mode" the prompt.
       # GOTCHA: --mode plan + --dangerously-skip-permissions => status:"ERROR".
       # Without skip-permissions it auto-denies tools and returns status:"SUCCESS"
       # with an EMPTY response and exit 0. --json-schema only binds under stream-json.
-      agy)    timeout "$TIMEOUT" agy --output-format stream-json --dangerously-skip-permissions \
+      agy)    timeout -k 15 "$TIMEOUT" agy --output-format stream-json --dangerously-skip-permissions \
+                --disable-slash-commands --print-timeout "${TIMEOUT}s" \
                 ${PANEL_AGY_MODEL:+--model "$PANEL_AGY_MODEL"} \
+                ${PANEL_AGY_EFFORT:+--effort "$PANEL_AGY_EFFORT"} \
                 --json-schema "$SCHEMA" -p "$PROMPT" ;;
       # GOTCHA: hard-fails ("Workspace Trust Required") in any untrusted dir without --trust.
       # GOTCHA (2026-10-22): grok's --permission-mode plan does NOT block writes — a probe
@@ -99,21 +135,28 @@ cmd_run() {
       # every write (editor and shell, even with --always-approve) fails "Read-only".
       grok)   # The private /tmp hides anything under it, so start from $HOME there.
               case "$PWD" in /tmp|/tmp/*) GROK_CWD="$HOME" ;; *) GROK_CWD="$PWD" ;; esac
-              timeout "$TIMEOUT" bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+              timeout -k 15 "$TIMEOUT" bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
                 --bind "$HOME/.grok" "$HOME/.grok" --chdir "$GROK_CWD" \
-                grok -p "$PROMPT" --output-format json ;;
-      cursor) timeout "$TIMEOUT" cursor-agent -p --trust --mode ask --output-format json \
+                grok --always-approve --no-subagents --no-memory \
+                ${PANEL_GROK_MODEL:+-m "$PANEL_GROK_MODEL"} \
+                ${PANEL_GROK_EFFORT:+--reasoning-effort "$PANEL_GROK_EFFORT"} \
+                --json-schema "$SCHEMA_JSON" \
+                -p "$PROMPT" --output-format json ;;
+      cursor) timeout -k 15 "$TIMEOUT" cursor-agent -p --trust --mode ask --output-format json \
                 ${PANEL_CURSOR_MODEL:+--model "$PANEL_CURSOR_MODEL"} \
                 "$PROMPT" ;;
     esac </dev/null >"$OUT/$name.raw" 2>"$OUT/$name.err"
     rc=$?
 
     case "$name" in
-      claude|cursor) jq -r '.result   // empty' <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
-      grok)          jq -r '.text     // empty' <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
-      agy)           jq -rs 'map(select(.event=="result"))|last.result.response // empty' \
-                        <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
-      codex)         : ;;  # already written via -o
+      claude) jq -r 'if .structured_output != null then (.structured_output | tojson) else (.result // empty) end' \
+                <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
+      cursor) jq -r '.result   // empty' <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
+      grok)   jq -r 'if .structured_output != null then (.structured_output | tojson) else (.text // empty) end' \
+                <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
+      agy)    jq -rs 'map(select(.event=="result"))|last.result.response // empty' \
+                <"$OUT/$name.raw" >"$OUT/$name.txt" 2>/dev/null ;;
+      codex)  : ;;  # already written via -o
     esac
 
     # Agents prepend narration before the JSON, so take the LAST balanced {...}
@@ -170,7 +213,9 @@ cmd_run() {
        --arg model "$(case $m in
           agy)    echo "${PANEL_AGY_MODEL:-default(gemini)}" ;;
           cursor) echo "${PANEL_CURSOR_MODEL:-default(composer)}" ;;
-          codex)  echo "default(openai)" ;; grok) echo "default(xai)" ;; *) echo default ;; esac)" \
+          codex)  echo "${PANEL_CODEX_MODEL:-default(openai)}" ;;
+          grok)   echo "${PANEL_GROK_MODEL:-default(xai)}" ;;
+          *)      echo default ;; esac)" \
        --arg target "$TARGET" --arg base "$BASE_SHA" \
        '{run:$run, ts:(now|todate), kind:$kind, member:$m, model:$model, outdir:$out,
          target:$target, base_sha:$base,
