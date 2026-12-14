@@ -7,6 +7,12 @@ Owner policy and fleet wiring only. If a capable agent would do it unprompted, i
 - Read `~/.config/agents/MACHINE.md` when it exists. It overrides anything here that cannot run on that machine. Machine facts go there, never here: this file is byte-identical on every box.
 - Run `wtask brief` once, unless a session-start hook has already printed it (Claude Code's does). Anyone may `wtask add`. `easy_win`: finish it if relevant, bounded, reversible, locally verifiable and within existing authority, then mark it done with a note and report it. `recommend`: surface it and wait for the owner. Unsure means recommend.
 
+## Rosenkreuz (RK) and external work
+
+- RK coordinates project loops. Check `rk fleet` and `rk -p PROJECT intake list` before working alongside one. Use the registered project name and root. Respect pauses, existing claims and the project's controller. Never start a competing worker. RK's own turns consume handoffs and must not claim themselves.
+- In an external CLI, optionally reserve paths before editing with `rk -p PROJECT intake claim "title" --file relative/path`. Repeat `--file` as needed. Save the returned ID. Claims guide agents and Git staging, without locking the filesystem.
+- Hand off finished work with `rk -p PROJECT intake submit --id ID --summary "changes, verification, remaining risks"`. Without a claim, replace `--id ID` with `"title" --file relative/path`. Check `intake list --all` for that ID. Report `pending_integration` as queued. Leave verification and resolution to RK. See `~/dev/weft-fabric/FLEET.md` under Rosenkreuz for branches, cancellation and results.
+
 ## Shared files
 
 This file and every skill live once in `~/dev/weft-fabric` and reach every CLI by symlink, never a copy. An edit here lands in every agent immediately, with no review step. CLIs differ in built-ins, so a skill redundant in yours may be another's only implementation. Fix an outright bug (broken path, dangling symlink, stale command) freely. Any edit to this file, and adding, retiring, restructuring or relinking anything, needs the owner's agreement. Read `ARRANGEMENT.md` first.

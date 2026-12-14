@@ -28,6 +28,7 @@ The value must be an ssh config alias, not a command.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -83,7 +84,31 @@ def leaf_writer() -> str:
     return f"{name or 'unknown'}@{host or 'leaf'}"
 
 
+def rk_brief() -> None:
+    """Read local RK state before a local exec or SSH handoff. Never start a loop."""
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    if not (state / "rosenkreuz/projects.json").is_file():
+        return
+    try:
+        result = subprocess.run(["rk", "intake", "brief"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=2, check=True)
+        info = json.loads(result.stdout)
+        if info is None:
+            return
+        project = info["project"]
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", project):
+            raise ValueError
+        last = info.get("latest_resolution")
+        suffix = f" | latest {last['id']} {last['status']}" if last else ""
+        print(f"RK {project} | {info['active']} active | {info['pending_integration']} pending_integration"
+              f"{suffix} | rk -p {project} intake list --all", flush=True)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        print("RK context unavailable. Check rk fleet for managed projects.", flush=True)
+
+
 def main(argv: list[str]) -> int:
+    if NAME == "wtask" and argv == ["brief"]:
+        rk_brief()
     if LOCAL.is_file():
         os.execv(str(LOCAL), [str(LOCAL), *argv])
     if NAME == "wnote" and "--by" not in argv:

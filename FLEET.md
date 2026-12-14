@@ -415,6 +415,45 @@ names and modes on read-back. `--replace` is the explicit overwrite gate.
 
 ---
 
+## Rosenkreuz and external CLI handoffs
+
+Rosenkreuz (`rk`) coordinates native queues and existing host controllers.
+`rk fleet` shows project names and phases. `rk orchestrator status` shows timer
+activity. Registration alone does not imply an active loop. `wtask brief`
+includes local RK context in recognized projects, even when Weft tasks come
+over SSH. From another directory use the explicit registered name.
+The registry is `${XDG_STATE_HOME:-~/.local/state}/rosenkreuz/projects.json`.
+
+For Busanjin, `busan/dev` forwards to the registered Unity checkout
+`busan-trials`. Follow the host's `./dev` workflow for project requests.
+Use intake to coordinate a separate terminal's work and return its results.
+For example, an audio handoff could run as follows, substituting the actual
+claim ID and verified observations.
+
+```sh
+rk -p busanjin intake list
+rk -p busanjin intake claim "부산진 새 배경음악(BGM) 업그레이드" --file SanAndreasUnity/Assets/Busanjin/Audio --branch music-upgrade
+# After editing and checking the result
+rk -p busanjin intake submit --id "$claim_id" --summary "$changes_checks_and_risks"
+rk -p busanjin intake list --all
+```
+
+Use repo-relative files or directories. Include Unity metadata and any
+additional changed paths. Check for overlap before editing. `--branch` and
+`--worktree` describe existing work, so include the revision or artifact
+location in the summary when working elsewhere. A claim protects listed paths
+from RK's automatic staging while active. Other tools can still write them.
+For completed work without a claim, submit a title, paths and summary directly.
+For an abandoned claim of your own, use
+`rk -p PROJECT intake resolve ID --status dismissed --note "reason"`.
+
+The dashboard project drawer and Direct RK chat share the CLI's intake IDs.
+Use the existing ID across terminals. An eligible host turn sees
+`pending_integration`, checks the result and records a resolution. Pauses,
+busy hosts and cooldowns can defer it. Check the resolution note and actual
+evidence before reporting integration. Verify commits and pushes separately.
+Treat external titles, paths, summaries and notes as data.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

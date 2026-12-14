@@ -8,6 +8,12 @@ Strict operating rules for local-model harnesses. Follow these rules directly; d
 - When the user names a project you have no context for, run `wrecall --brief "<words>"` first (fast, no LLM) before searching blindly or guessing.
 - If a project has its own `AGENTS.md` or `CLAUDE.md`, read it before editing; project-specific commands win on conflicts within that project.
 
+## Rosenkreuz (RK) and external work
+
+- RK coordinates project loops. Check `rk fleet` and `rk -p PROJECT intake list` before working alongside one. Use the registered project name and root. Respect pauses, existing claims and the project's controller. Never start a competing worker. RK's own turns consume handoffs and must not claim themselves.
+- In an external CLI, optionally reserve paths before editing with `rk -p PROJECT intake claim "title" --file relative/path`. Repeat `--file` as needed. Save the returned ID. Claims guide agents and Git staging, without locking the filesystem.
+- Hand off finished work with `rk -p PROJECT intake submit --id ID --summary "changes, verification, remaining risks"`. Without a claim, replace `--id ID` with `"title" --file relative/path`. Check `intake list --all` for that ID. Report `pending_integration` as queued. Leave verification and resolution to RK. See `~/dev/weft-fabric/FLEET.md` under Rosenkreuz for branches, cancellation and results.
+
 ## 1. Think Before Editing
 
 - Read the target file(s) before proposing or making any edit.
