@@ -41,6 +41,12 @@ class SessionContext(unittest.TestCase):
             self.assertIn('RK demo | 1 active | 2 pending_integration', run())
             self.assertTrue(run().endswith('TASKS brief\n'))
             self.assertEqual(run('list'), 'TASKS list\n')
+            self.assertNotIn('RK dashboard', run())
+            env['REPLY_JSON'] = json.dumps(dict(project='demo', active=0, pending_integration=0,
+                                                dashboard_console=True))
+            self.assertIn('rk -p demo ask', run())
+            self.assertIn('rk -p demo report', run())
+            self.assertTrue(run().endswith('TASKS brief\n'))
             env['REPLY_JSON'] = 'broken'
             self.assertIn('unavailable', run())
             self.assertTrue(run().endswith('TASKS brief\n'))

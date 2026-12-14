@@ -102,6 +102,10 @@ def rk_brief() -> None:
         suffix = f" | latest {last['id']} {last['status']}" if last else ""
         print(f"RK {project} | {info['active']} active | {info['pending_integration']} pending_integration"
               f"{suffix} | rk -p {project} intake list --all", flush=True)
+        if info.get("dashboard_console") is True:
+            print(f"RK dashboard | rk -p {project} report 'finding' [--completed N --total M --unit cases] | "
+                  f"rk -p {project} ask 'question' --finding ... --option ... --recommend ... --why ... | "
+                  "For one action use --permission without options. Only allow grants it. No secrets.", flush=True)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         print("RK context unavailable. Check rk fleet for managed projects.", flush=True)
 
