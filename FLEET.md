@@ -415,6 +415,27 @@ names and modes on read-back. `--replace` is the explicit overwrite gate.
 
 ---
 
+## Suno music tools
+
+Fabric manages the [official Suno MCP endpoint](https://help.suno.com/en/articles/14551425)
+on machines with the empty marker `~/.config/agents/suno-mcp.enabled`.
+The `scripts/suno-mcp` adapter runs during normal sync for Codex, Claude Code,
+Antigravity (the Gemini target), Cursor, Pi and Hermes. DSH has no verified
+native Suno OAuth path. The adapter uses Python 3.11+ for TOML and PyYAML for Hermes.
+
+Each client owns its OAuth sign-in. Fabric checks the endpoint setting and
+adds missing entries. It leaves conflicting or disabled entries alone and
+reports drift. Sync never signs in or shares credentials. A successful
+configuration check says nothing about account authorization. Verify access
+with Suno's read-only `account-usage` tool before a music session.
+
+Keep generation, credit spending, library changes and publishing within the
+owner's request. For RK projects, claim local output paths before exporting
+and include the song ID, revision and playback checks in the handoff.
+
+To stop management on a machine remove the marker. Existing client settings
+remain in place. Remove the server and revoke OAuth separately to disconnect.
+
 ## Rosenkreuz and external CLI handoffs
 
 Rosenkreuz (`rk`) coordinates native queues and existing host controllers.

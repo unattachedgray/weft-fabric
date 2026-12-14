@@ -33,6 +33,11 @@
       "plugin_skills": true,
       "post": [
         {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check claude",
+          "apply": "scripts/suno-mcp claude"
+        },
+        {
           "name": "home AGENTS.md exclusion",
           "check": "scripts/claude-exclude-home-agents --check",
           "apply": "scripts/claude-exclude-home-agents"
@@ -54,7 +59,14 @@
       "method": "symlink",
       "machine_local": true,
       "skills_dir": "$HOME/.codex/skills",
-      "plugin_skills": true
+      "plugin_skills": true,
+      "post": [
+        {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check codex",
+          "apply": "scripts/suno-mcp codex"
+        }
+      ]
     },
     {
       "name": "gemini",
@@ -67,7 +79,14 @@
       "method": "symlink",
       "machine_local": true,
       "skills_dir": "$HOME/.gemini/config/skills",
-      "plugin_skills": true
+      "plugin_skills": true,
+      "post": [
+        {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check gemini",
+          "apply": "scripts/suno-mcp gemini"
+        }
+      ]
     },
     {
       "name": "cursor",
@@ -82,6 +101,11 @@
       "skills_dir": null,
       "note": "No global instruction file: verified by probing cursor-agent. It walks ancestors for AGENTS.md, so ~/AGENTS.md covers projects UNDER $HOME but nothing outside it. `post` installs a project-level .cursor/rules symlink for repos under ~/dev, which also covers repos whose own AGENTS.md belongs to another tool. Projects outside $HOME still need it installed explicitly.",
       "post": [
+        {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check cursor",
+          "apply": "scripts/suno-mcp cursor"
+        },
         {
           "name": "project rules",
           "check": "scripts/install-cursor-rule.sh --check --all",
@@ -111,7 +135,14 @@
       "machine_local": true,
       "skills_dir": "$HOME/AI/harnesses/homes/pi/skills",
       "plugin_skills": true,
-      "note": "Pi walks ancestors for AGENTS.md and dedupes by path, not real path, so a second link in its agent directory would load the principles twice under $HOME. As with Cursor, projects outside $HOME get none of it."
+      "note": "Pi walks ancestors for AGENTS.md and dedupes by path, not real path, so a second link in its agent directory would load the principles twice under $HOME. As with Cursor, projects outside $HOME get none of it.",
+      "post": [
+        {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check pi",
+          "apply": "scripts/suno-mcp pi"
+        }
+      ]
     },
     {
       "name": "hermes",
@@ -123,7 +154,14 @@
       "method": "symlink",
       "machine_local": true,
       "skills_dir": null,
-      "note": "Hermes reads SOUL.md from HERMES_HOME as its global instruction slot; linking it to the local-model profile gives local/AMM sessions strict operating rules without touching Hermes's managed skills directory."
+      "note": "Hermes reads SOUL.md from HERMES_HOME as its global instruction slot; linking it to the local-model profile gives local/AMM sessions strict operating rules without touching Hermes's managed skills directory.",
+      "post": [
+        {
+          "name": "Suno MCP",
+          "check": "scripts/suno-mcp --check hermes",
+          "apply": "scripts/suno-mcp hermes"
+        }
+      ]
     }
   ]
 }

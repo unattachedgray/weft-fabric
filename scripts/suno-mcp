@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Opt-in Suno endpoints. Never handle OAuth credentials or launch sign-in during sync."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+URL = "https://api.suno.com/mcp"
+HOME = Path.home()
+ENABLED = HOME / ".config/agents/suno-mcp.enabled"
+TARGETS = {
+    "codex": (".codex/config.toml", {"url": URL}),
+    "claude": (".claude.json", {"type": "http", "url": URL}),
+    "gemini": (".gemini/config/mcp_config.json", {"serverUrl": URL}),
+    "cursor": (".cursor/mcp.json", {"url": URL}),
+    "pi": ("AI/harnesses/homes/pi/mcp.json", {"url": URL, "exposure": "deferred"}),
+    "hermes": ("AI/harnesses/homes/hermes/config.yaml", {"url": URL, "auth": "oauth"}),
+}
+
+
+def parse(path, text):
+    if path.suffix == ".toml":
+        import tomllib
+        return tomllib.loads(text), "mcp_servers"
+    if path.suffix == ".yaml":
+        import yaml
+        return yaml.safe_load(text) or {}, "mcp_servers"
+    return json.loads(text), "mcpServers"
+
+
+def add(path, original, data, key, entry):
+    old = original or ""
+    if path.suffix == ".toml":
+        new = old.rstrip() + f'\n\n[mcp_servers.suno]\nurl = "{URL}"\n'
+    elif path.suffix == ".yaml":
+        block = f'  suno:\n    url: "{URL}"\n    auth: oauth\n'
+        if key in data:
+            new = old.replace("mcp_servers:\n", "mcp_servers:\n" + block, 1)
+        else:
+            new = old.rstrip() + "\nmcp_servers:\n" + block
+    else:
+        new = json.dumps({**data, key: {**data.get(key, {}), "suno": entry}},
+                         ensure_ascii=False, indent=2) + "\n"
+    expected = {**data, key: {**data.get(key, {}), "suno": entry}}
+    if parse(path, new)[0] != expected:
+        raise ValueError("unsupported config layout")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        f.write(new)
+    try:
+        if (path.read_text() if path.exists() else None) != original:
+            raise ValueError("concurrent change")
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
+def sync(name, check):
+    rel, entry = TARGETS[name]
+    path = HOME / rel
+    if path.is_symlink():
+        raise ValueError("symlinked config")
+    original = path.read_text() if path.exists() else None
+    data, key = parse(path, original if original is not None else ("{}" if path.suffix == ".json" else ""))
+    servers = data.get(key, {})
+    if "suno" in servers:
+        current = servers["suno"]
+        if (any(current.get(k) != v for k, v in entry.items() if k != "exposure")
+                or current.get("disabled") or current.get("enabled") is False):
+            raise ValueError("existing Suno definition differs or is disabled")
+        return 0
+    if check:
+        return 1
+    if name == "claude":
+        # Claude writes its own shared state frequently. Use its native user-scope editor.
+        subprocess.run(["claude", "mcp", "add", "--scope", "user", "--transport", "http",
+                        "suno", URL], cwd=HOME, check=True, timeout=20,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    else:
+        add(path, original, data, key, entry)
+    if sync(name, True):
+        raise ValueError("missing after write")
+    print(f"changed: {name} Suno MCP")
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=TARGETS)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if not ENABLED.is_file():
+        sys.exit(0)
+    try:
+        sys.exit(sync(args.target, args.check))
+    except Exception as error:
+        # Parser diagnostics can include private configuration values.
+        sys.exit(f"{args.target}: Suno MCP configuration failed ({type(error).__name__}). Check local settings.")
