@@ -103,7 +103,9 @@ def rk_brief() -> None:
         print(f"RK {project} | {info['active']} active | {info['pending_integration']} pending_integration"
               f"{suffix} | rk -p {project} intake list --all", flush=True)
         if info.get("dashboard_console") is True:
-            print(f"RK dashboard | rk -p {project} report 'finding' [--completed N --total M --unit cases] | "
+            report_flags = (" [--recommend 'next action' --document docs/report.md]"
+                            if info.get("dashboard_reports") is True else "")
+            print(f"RK dashboard | rk -p {project} report 'finding'{report_flags} [--completed N --total M --unit cases] | "
                   f"rk -p {project} ask 'question' --finding ... --option ... --recommend ... --why ... | "
                   "For one action use --permission without options. Only allow grants it. No secrets.", flush=True)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):

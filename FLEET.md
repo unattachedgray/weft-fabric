@@ -485,7 +485,13 @@ rk -p busanjin ask "Which mix first?" --finding "All stems align." --option "Ful
 rk -p busanjin ask "Save one preview in the project audio folder?" --permission
 ```
 
-Reports expire after 15 minutes. Use intake for durable results. Questions
+The card highlight lasts 15 minutes. On versions advertising `--document`,
+publish a finding with `rk -p busanjin report "Mix checked" --recommend "Test the quiet passage" --document docs/mix-review.md`.
+Either option can be used alone. Only publish public UTF-8 Markdown or text
+under the registered project's docs/ or reports/ directory, up to 48 KB.
+RK keeps the snapshot and completed worker reports for up to 30 days.
+Label advice in a managed worker's final reply with `Recommendation:` or
+`다음 단계:`. Use intake to hand off work for integration. Questions
 wait up to 90 seconds by default. Keep secrets out of the dashboard. Only
 a matching `allow` grants the specific permission requested. A denial can
 include an alternative direction. Expiry and errors grant nothing. Preserve

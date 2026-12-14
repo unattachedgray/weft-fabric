@@ -46,6 +46,9 @@ class SessionContext(unittest.TestCase):
                                                 dashboard_console=True))
             self.assertIn('rk -p demo ask', run())
             self.assertIn('rk -p demo report', run())
+            self.assertNotIn('--document', run())
+            env['REPLY_JSON'] = json.dumps(dict(json.loads(env['REPLY_JSON']), dashboard_reports=True))
+            self.assertIn("--recommend 'next action' --document docs/report.md", run())
             self.assertTrue(run().endswith('TASKS brief\n'))
             env['REPLY_JSON'] = 'broken'
             self.assertIn('unavailable', run())
