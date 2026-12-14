@@ -50,6 +50,7 @@ class SessionContext(unittest.TestCase):
             env['REPLY_JSON'] = json.dumps(dict(json.loads(env['REPLY_JSON']), dashboard_reports=True))
             self.assertIn("--recommend 'next action' --document docs/report.md", run())
             self.assertTrue(run().endswith('TASKS brief\n'))
+            self.assertIn('report --from-json', run())
             env['REPLY_JSON'] = 'broken'
             self.assertIn('unavailable', run())
             self.assertTrue(run().endswith('TASKS brief\n'))

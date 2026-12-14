@@ -489,6 +489,10 @@ The card highlight lasts 15 minutes. On versions advertising `--document`,
 publish a finding with `rk -p busanjin report "Mix checked" --recommend "Test the quiet passage" --document docs/mix-review.md`.
 Either option can be used alone. Only publish public UTF-8 Markdown or text
 under the registered project's docs/ or reports/ directory, up to 48 KB.
+For a structured report use `rk -p busanjin report --from-json reports/finding.json`
+or pipe the same JSON into `rk -p busanjin report --from-json -`. Include
+`text` and optionally `details`, `recommendation`, `document` (literal Markdown),
+`completed`, `total` and `unit`. Keep the returned report ID for reference.
 RK keeps the snapshot and completed worker reports for up to 30 days.
 Label advice in a managed worker's final reply with `Recommendation:` or
 `다음 단계:`. Use intake to hand off work for integration. Questions
