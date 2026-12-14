@@ -22,6 +22,10 @@ full log and exit code back to you** when the job ends.
 - `runner.sh` — runs inside the window: shows the commands with line numbers, authenticates sudo, runs the job, tees to `output.log`, writes `exit_code`. A watchdog in it reports and tries to resume a job process that froze.
 - `wait.sh` — blocks until a job ends and reports it. It also returns when the window was closed or the job froze, so you never wait on a job that cannot finish.
 
+## RK dashboard review
+
+RK-managed workers set `RK_ELEVATION_PROJECT`. An external CLI can set it to the registered project name for a single invocation of run.sh. Use a short, non-sensitive title describing the target, reason and impact. Keep all credentials out of the title and script. The dashboard can request local review or decline. A failed request stops before launch. Review the script and type RUN in the separate local terminal to proceed. Only sudo handles authentication. RK receives the exit status and no job log. Verify results separately using non-sensitive checks. Outside this mode the normal procedure below applies.
+
 ## Procedure: a root script (the normal case)
 
 ### 1. Write one self-contained root script

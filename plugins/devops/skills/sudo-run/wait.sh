@@ -18,6 +18,7 @@ START=$(date +%s)
 stalled_for=0
 
 print_log() {
+  [ ! -f "$JOB_DIR/local-review" ] || return 0
   [ -s "$LOG" ] || return 0
   cat "$LOG"
   [ "$(tail -c 1 "$LOG" | wc -l)" -eq 0 ] && echo

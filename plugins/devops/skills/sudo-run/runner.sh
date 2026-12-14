@@ -54,6 +54,15 @@ echo "  password to run them, or press Ctrl+C to cancel."
 echo "-----------------------------------------------"
 echo
 
+if [ -f "$JOB_DIR/local-review" ]; then
+  echo "RK requested review only. Type RUN then Enter here (input hidden) to authorize this script, or press Enter to cancel."
+  if ! IFS= read -rs answer || [ "$answer" != RUN ]; then
+    finish 130
+    exit 130
+  fi
+  unset answer
+fi
+
 # Authenticate (the prompt is visible in this window only). A password prompt
 # times out after a few minutes; an owner who is away is not a failure, so ask
 # again until a password is accepted or the owner cancels.

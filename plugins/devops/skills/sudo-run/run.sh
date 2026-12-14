@@ -27,8 +27,8 @@ fi
 
 NAME="$(basename "$SCRIPT" .sh | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)"
 JOB="${XDG_STATE_HOME:-$HOME/.local/state}/sudo-jobs/${NAME%-}-$(date +%s)"
-mkdir -p "$JOB"
-chmod 700 "$JOB"
+mkdir -p "$(dirname "$JOB")"
+JOB="$(mktemp -d "$JOB-XXXXXXXX")"
 
 # Run a private copy, so what the owner reviews in the window is what runs.
 install -m 600 "$SCRIPT" "$JOB/root.sh"
@@ -37,5 +37,19 @@ cat > "$JOB/cmd.sh" <<EOF
 sudo bash "$JOB/root.sh" </dev/null
 EOF
 
+if [[ -n "${RK_ELEVATION_PROJECT:-}" ]]; then
+  # The waiting terminal owns the job. The dashboard has no command or script endpoint.
+  rk -p "$RK_ELEVATION_PROJECT" ask "Review an administrator task on this machine?" \
+    --elevation --finding "${2:-An RK worker needs a local administrator review.}" --timeout 180 \
+    >/dev/null || { echo "Local review unavailable or declined." >&2; exit 130; }
+  touch "$JOB/local-review"
+  bash "$SKILL_DIR/launch.sh" "$JOB" >/dev/null 2>&1 || { echo "Terminal could not open." >&2; exit 1; }
+  rk -p "$RK_ELEVATION_PROJECT" report "Review the proposed administrator action in the local terminal." >/dev/null || true
+  code=0
+  bash "$SKILL_DIR/wait.sh" "$JOB" >/dev/null 2>&1 || code=$?
+  rk -p "$RK_ELEVATION_PROJECT" report "Local administrator review ended with exit code $code." >/dev/null || true
+  echo "Local review exit code $code"
+  exit "$code"
+fi
 bash "$SKILL_DIR/launch.sh" "$JOB" >&2
 exec bash "$SKILL_DIR/wait.sh" "$JOB"
