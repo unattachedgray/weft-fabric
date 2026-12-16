@@ -43,6 +43,11 @@
           "apply": "scripts/ptc-mcp claude"
         },
         {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check claude",
+          "apply": "scripts/unattached-mcp claude"
+        },
+        {
           "name": "home AGENTS.md exclusion",
           "check": "scripts/claude-exclude-home-agents --check",
           "apply": "scripts/claude-exclude-home-agents"
@@ -75,6 +80,11 @@
           "name": "PTC MCP",
           "check": "scripts/ptc-mcp --check codex",
           "apply": "scripts/ptc-mcp codex"
+        },
+        {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check codex",
+          "apply": "scripts/unattached-mcp codex"
         }
       ]
     },
@@ -100,6 +110,11 @@
           "name": "PTC MCP",
           "check": "scripts/ptc-mcp --check gemini",
           "apply": "scripts/ptc-mcp gemini"
+        },
+        {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check gemini",
+          "apply": "scripts/unattached-mcp gemini"
         }
       ]
     },
@@ -125,6 +140,11 @@
           "name": "PTC MCP",
           "check": "scripts/ptc-mcp --check cursor",
           "apply": "scripts/ptc-mcp cursor"
+        },
+        {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check cursor",
+          "apply": "scripts/unattached-mcp cursor"
         },
         {
           "name": "project rules",
@@ -166,6 +186,11 @@
           "name": "PTC MCP",
           "check": "scripts/ptc-mcp --check pi",
           "apply": "scripts/ptc-mcp pi"
+        },
+        {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check pi",
+          "apply": "scripts/unattached-mcp pi"
         }
       ]
     },
@@ -190,6 +215,11 @@
           "name": "PTC MCP",
           "check": "scripts/ptc-mcp --check hermes",
           "apply": "scripts/ptc-mcp hermes"
+        },
+        {
+          "name": "Unattached MCP",
+          "check": "scripts/unattached-mcp --check hermes",
+          "apply": "scripts/unattached-mcp hermes"
         }
       ]
     }

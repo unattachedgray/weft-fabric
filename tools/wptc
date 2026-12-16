@@ -26,6 +26,8 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
+import urllib.request
 
 VERSION = "0.1.0"
 SELF_NAMES = {"wptc", "ptc", "wptc-mcp"}
@@ -195,24 +197,37 @@ def _normalize_server_entry(name: str, entry: object) -> dict | None:
     if entry.get("disabled") is True or entry.get("enabled") is False:
         return None
     cmd = entry.get("command")
-    if not isinstance(cmd, str) or not cmd.strip():
-        return None  # HTTP/SSE remote server — not a local stdio server
-    args = entry.get("args") or []
-    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
-        return None
-    env = entry.get("env") or {}
-    if not isinstance(env, dict):
-        env = {}
-    env_clean = {str(k): str(v) for k, v in env.items() if v is not None}
-    resolved = shutil.which(cmd) or (cmd if Path(cmd).expanduser().is_file() else None)
-    if not resolved:
-        return None
-    return {
-        "name": name,
-        "command": str(Path(resolved).expanduser()),
-        "args": list(args),
-        "env": env_clean,
-    }
+    if isinstance(cmd, str) and cmd.strip():
+        args = entry.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            return None
+        env = entry.get("env") or {}
+        if not isinstance(env, dict):
+            env = {}
+        env_clean = {str(k): str(v) for k, v in env.items() if v is not None}
+        resolved = shutil.which(cmd) or (cmd if Path(cmd).expanduser().is_file() else None)
+        if not resolved:
+            return None
+        return {
+            "name": name,
+            "transport": "stdio",
+            "command": str(Path(resolved).expanduser()),
+            "args": list(args),
+            "env": env_clean,
+        }
+    url = entry.get("url") or entry.get("serverUrl")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        if entry.get("auth") == "oauth":
+            return None  # OAuth-gated endpoints cannot complete interactive sign-in inside wptc
+        headers = entry.get("headers") or {}
+        headers_clean = {str(k): str(v) for k, v in headers.items() if isinstance(k, str) and v is not None} if isinstance(headers, dict) else {}
+        return {
+            "name": name,
+            "transport": "http",
+            "url": url,
+            "headers": headers_clean,
+        }
+    return None
 
 
 def discover_servers(
@@ -399,6 +414,147 @@ class McpStdioClient:
                 pass
 
 
+class McpHttpClient:
+    """Minimal stdlib Streamable HTTP JSON-RPC 2.0 client for remote/local HTTP MCP servers."""
+
+    def __init__(self, spec: dict, timeout: float = 15.0):
+        self.spec = spec
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._initialized = False
+        self._session_id: str | None = None
+        self._tools_cache: list[dict] | None = None
+
+    def _post(self, payload: dict, timeout: float | None = None, expect_reply: bool = True) -> dict:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": f"wptc/{VERSION}",
+        }
+        headers.update(self.spec.get("headers") or {})
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        req = urllib.request.Request(self.spec["url"], data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout if timeout is not None else self.timeout) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self._session_id = sid
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise PermissionError(f"HTTP {exc.code} auth required for MCP server '{self.spec['name']}'")
+            body = exc.read(400).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"HTTP {exc.code} from {self.spec['name']}: {body[:200]}")
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"HTTP error talking to {self.spec['name']}: {exc.reason}")
+
+        if not expect_reply or not raw:
+            return {}
+        if "text/event-stream" in ctype or raw.startswith("event:") or raw.startswith("data:"):
+            req_id = payload.get("id")
+            last_msg = None
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    chunk = line[5:].strip()
+                    if not chunk:
+                        continue
+                    try:
+                        msg = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    last_msg = msg
+                    if req_id is None or msg.get("id") == req_id:
+                        break
+            if not isinstance(last_msg, dict):
+                raise RuntimeError(f"Unparseable SSE response from {self.spec['name']}")
+            msg = last_msg
+        else:
+            msg = json.loads(raw)
+        if "error" in msg:
+            e = msg["error"]
+            raise RuntimeError(f"MCP error from {self.spec['name']}: {e.get('message', e)}")
+        return msg.get("result") or {}
+
+    def _ensure_init(self) -> None:
+        if self._initialized:
+            return
+        req_id = self._next_id
+        self._next_id += 1
+        self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "wptc", "version": VERSION},
+                },
+            },
+            timeout=min(self.timeout, UPSTREAM_INIT_TIMEOUT),
+        )
+        try:
+            self._post(
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                timeout=min(self.timeout, 5.0),
+                expect_reply=False,
+            )
+        except Exception:
+            pass
+        self._initialized = True
+
+    def list_tools(self) -> list[dict]:
+        with self._lock:
+            if self._tools_cache is not None:
+                return self._tools_cache
+            self._ensure_init()
+            req_id = self._next_id
+            self._next_id += 1
+            res = self._post({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}})
+            self._tools_cache = res.get("tools") or []
+            return self._tools_cache
+
+    def call_tool(self, name: str, arguments: dict, timeout: float | None = None) -> tuple[object, int, bool]:
+        with self._lock:
+            self._ensure_init()
+            req_id = self._next_id
+            self._next_id += 1
+            res = self._post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+                timeout=timeout,
+            )
+            raw_bytes = len(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            is_err = bool(res.get("isError"))
+            if isinstance(res.get("structuredContent"), (dict, list)):
+                return res["structuredContent"], raw_bytes, is_err
+            content = res.get("content") or []
+            if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+                text = content[0].get("text", "")
+                try:
+                    return json.loads(text), raw_bytes, is_err
+                except (ValueError, TypeError):
+                    return text, raw_bytes, is_err
+            if isinstance(content, list) and all(c.get("type") == "text" for c in content):
+                joined = "\n".join(c.get("text", "") for c in content)
+                try:
+                    return json.loads(joined), raw_bytes, is_err
+                except (ValueError, TypeError):
+                    return joined, raw_bytes, is_err
+            return res, raw_bytes, is_err
+
+    def close(self) -> None:
+        return None
+
+
 # Embedded stdlib helper copied read-only into the bwrap sandbox.
 SANDBOX_PTC_MODULE = r'''"""Sandboxed PTC client module — talks ONLY to host broker over Unix socket."""
 import json
@@ -551,13 +707,17 @@ class PtcBroker:
         self.used_servers: set[str] = set()
         self.used_tools: list[str] = []
 
-    def _client_for(self, server: str) -> McpStdioClient:
+    def _client_for(self, server: str) -> McpStdioClient | McpHttpClient:
         if server not in self.servers:
             raise KeyError(f"Unknown or unavailable MCP server '{server}'. Available: {sorted(self.servers)}")
         with self._clients_lock:
             cli = self._clients.get(server)
             if cli is None:
-                cli = McpStdioClient(self.servers[server], timeout=self.call_timeout)
+                spec = self.servers[server]
+                if spec.get("transport") == "http":
+                    cli = McpHttpClient(spec, timeout=self.call_timeout)
+                else:
+                    cli = McpStdioClient(spec, timeout=self.call_timeout)
                 self._clients[server] = cli
             return cli
 
@@ -576,6 +736,10 @@ class PtcBroker:
                 continue
             try:
                 tools = self._client_for(srv).list_tools()
+            except PermissionError as exc:
+                if include_denied:
+                    out.append({"server": srv, "auth_required": str(exc)})
+                continue
             except Exception as exc:
                 if include_denied:
                     out.append({"server": srv, "error": str(exc)})
@@ -937,10 +1101,12 @@ def run_doctor(source: str = "auto", config_file: str | None = None) -> dict:
         broker.close()
     by_server: dict[str, dict[str, int]] = {}
     for srv in sorted(servers):
-        by_server[srv] = {"allowed": 0, "denied": 0, "errors": 0}
+        by_server[srv] = {"transport": servers[srv].get("transport", "stdio"), "allowed": 0, "denied": 0, "errors": 0}
     for it in items:
         s = it["server"]
-        if "error" in it:
+        if "auth_required" in it:
+            by_server[s]["auth_required"] = 1
+        elif "error" in it:
             by_server[s]["errors"] += 1
         elif it.get("allowed"):
             by_server[s]["allowed"] += 1

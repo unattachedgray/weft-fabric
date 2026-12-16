@@ -1,3 +1,4 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.machinery
 import importlib.util
 import json
@@ -7,11 +8,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PTC_MCP_SCRIPT = ROOT / "scripts/ptc-mcp"
+UNATTACHED_MCP_SCRIPT = ROOT / "scripts/unattached-mcp"
 WPTC_BIN = ROOT / "tools/wptc"
 WPTC_MCP_BIN = ROOT / "tools/wptc-mcp"
 
@@ -260,6 +263,132 @@ class WptcSandboxAndMcpTests(unittest.TestCase):
         self.assertEqual(stats["total_runs"], 3)
         self.assertEqual(stats["ok_runs"], 1)
         self.assertEqual(stats["total_denied_calls"], 2)
+
+
+class UnattachedMcpWiringTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+
+    def invoke(self, name, *args, code=0):
+        result = subprocess.run(
+            [str(UNATTACHED_MCP_SCRIPT), name, *args],
+            env=dict(os.environ, HOME=str(self.home)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result
+
+    def test_wiring_and_disabled_opt_out(self):
+        disabled = self.home / ".config/agents/unattached-mcp.disabled"
+        disabled.parent.mkdir(parents=True)
+        disabled.touch()
+        self.invoke("codex")
+        self.assertFalse((self.home / ".codex").exists())
+        disabled.unlink()
+
+        fixtures = {
+            "claude": (".claude.json", '{"mcpServers":{"existing":{"command":"test"}}}'),
+            "codex": (".codex/config.toml", '# existing\n[model_providers.local]\nname="test"\n'),
+            "gemini": (".gemini/config/mcp_config.json", '{"existing":true}'),
+            "pi": ("AI/harnesses/homes/pi/mcp.json", '{"existing":true}'),
+            "hermes": ("AI/harnesses/homes/hermes/config.yaml", "mcp_servers:\n  existing:\n    command: test\n"),
+        }
+        for name, (rel, text) in fixtures.items():
+            with self.subTest(name=name):
+                path = self.home / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                self.invoke(name)
+                new = path.read_text(encoding="utf-8")
+                self.assertIn("https://www.unattached.me/api/mcp.php", new)
+                self.invoke(name, "--check")
+                inode = path.stat().st_ino
+                self.invoke(name)
+                self.assertEqual(inode, path.stat().st_ino)
+
+
+@unittest.skipUnless(shutil.which("bwrap"), "bwrap not installed")
+class WptcHttpMcpTests(unittest.TestCase):
+    def test_streamable_http_mcp_in_sandbox(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                msg = json.loads(self.rfile.read(length).decode("utf-8"))
+                if "id" not in msg:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                m = msg["method"]
+                p = msg.get("params") or {}
+                if m == "initialize":
+                    res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "http-mock", "version": "1.0"}}
+                elif m == "tools/list":
+                    res = {
+                        "tools": [
+                            {
+                                "name": "select",
+                                "description": "Read-only search",
+                                "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                            },
+                            {
+                                "name": "delete_post",
+                                "description": "Mutating op",
+                                "inputSchema": {"type": "object", "properties": {}},
+                                "annotations": {"readOnlyHint": False, "destructiveHint": True},
+                            },
+                        ]
+                    }
+                elif m == "tools/call":
+                    q = (p.get("arguments") or {}).get("q", "")
+                    sc = {"query": q, "items": [{"ref": f"post:{i}", "title": f"Item {i}"} for i in range(25)]}
+                    res = {"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": False}
+                else:
+                    res = {}
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = td_path / "servers.json"
+            cfg.write_text(json.dumps({"mcpServers": {"blog": {"serverUrl": f"http://127.0.0.1:{port}/mcp"}}}), encoding="utf-8")
+            env = dict(os.environ, WPTC_STATE_DIR=str(td_path / "state"))
+            # Positive control: HTTP MCP readOnlyHint=True runs inside bwrap (which has no network itself!)
+            r = subprocess.run(
+                [str(WPTC_BIN), "run", "--config", str(cfg), "--json", "-c",
+                 "res = ptc.blog.select(q='silla'); print(json.dumps({'q': res['query'], 'n': len(res['items'])}))"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            out = json.loads(r.stdout)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(json.loads(out["stdout"]), {"q": "silla", "n": 25})
+            self.assertGreater(out["stats"]["reduction_ratio"], 5.0)
+            # Negative control: delete_post denied
+            r2 = subprocess.run(
+                [str(WPTC_BIN), "run", "--config", str(cfg), "--json", "-c", "ptc.blog.delete_post()"],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+            self.assertNotEqual(r2.returncode, 0)
+            out2 = json.loads(r2.stdout)
+            self.assertEqual(out2["stats"]["denied_calls"], 1)
 
 
 if __name__ == "__main__":

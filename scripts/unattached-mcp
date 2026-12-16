@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Wire the public read-only unattached.me MCP endpoint into each CLI's MCP config.
+
+Enabled by default fleet-wide; touch ~/.config/agents/unattached-mcp.disabled to
+opt out on a specific machine. Never overwrites a conflicting custom `unattached`
+entry, never spawns `claude`, and writes atomically.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+URL = "https://www.unattached.me/api/mcp.php"
+HOME = Path.home()
+DISABLED = HOME / ".config/agents/unattached-mcp.disabled"
+SERVER_NAME = "unattached"
+
+TARGETS = {
+    "codex": (".codex/config.toml", {"url": URL}),
+    "claude": (".claude.json", {"type": "http", "url": URL}),
+    "gemini": (".gemini/config/mcp_config.json", {"serverUrl": URL}),
+    "cursor": (".cursor/mcp.json", {"url": URL}),
+    "pi": (
+        "AI/harnesses/homes/pi/mcp.json",
+        {
+            "url": URL,
+            "description": "Read-only public archive of unattached.me (posts, articles, daily news, stats, related posts).",
+            "exposure": "deferred",
+        },
+    ),
+    "hermes": ("AI/harnesses/homes/hermes/config.yaml", {"url": URL}),
+}
+
+
+def parse(path: Path, text: str) -> tuple[dict, str]:
+    if path.suffix == ".toml":
+        import tomllib
+        return tomllib.loads(text), "mcp_servers"
+    if path.suffix == ".yaml":
+        import yaml
+        return yaml.safe_load(text) or {}, "mcp_servers"
+    return (json.loads(text) if text.strip() else {}), "mcpServers"
+
+
+def add(path: Path, original: str | None, data: dict, key: str, entry: dict) -> None:
+    old = original or ""
+    if path.suffix == ".toml":
+        block = f'\n\n[mcp_servers.{SERVER_NAME}]\nurl = "{URL}"\n'
+        new = old.rstrip() + block if old.strip() else block.lstrip()
+    elif path.suffix == ".yaml":
+        block = f'  {SERVER_NAME}:\n    url: "{URL}"\n'
+        if key in data and "mcp_servers:\n" in old:
+            new = old.replace("mcp_servers:\n", "mcp_servers:\n" + block, 1)
+        else:
+            new = (old.rstrip() + "\n" if old.strip() else "") + "mcp_servers:\n" + block
+    else:
+        updated = {**data, key: {**data.get(key, {}), SERVER_NAME: entry}}
+        new = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+
+    expected = {**data, key: {**data.get(key, {}), SERVER_NAME: entry}}
+    if parse(path, new)[0] != expected:
+        raise ValueError("unsupported config layout")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as f:
+        f.write(new)
+        tmp_name = f.name
+    try:
+        if (path.read_text(encoding="utf-8") if path.exists() else None) != original:
+            raise ValueError("concurrent change")
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
+def _matches(current: dict, expected: dict) -> bool:
+    if not isinstance(current, dict):
+        return False
+    if current.get("disabled") or current.get("enabled") is False:
+        return False
+    for k in ("url", "serverUrl", "type"):
+        if k in expected and current.get(k) != expected[k]:
+            return False
+    return True
+
+
+def sync(name: str, check: bool) -> int:
+    rel, entry = TARGETS[name]
+    path = HOME / rel
+    if path.is_symlink():
+        raise ValueError("symlinked config")
+    original = path.read_text(encoding="utf-8") if path.exists() else None
+    empty = "{}" if path.suffix == ".json" else ""
+    data, key = parse(path, original if original is not None else empty)
+    servers = data.get(key) or {}
+    if SERVER_NAME in servers:
+        if not _matches(servers[SERVER_NAME], entry):
+            raise ValueError("existing unattached definition differs or is disabled")
+        return 0
+    if check:
+        return 1
+    add(path, original, data, key, entry)
+    if sync(name, True) != 0:
+        raise ValueError("missing after write")
+    print(f"changed: {name} Unattached MCP")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=sorted(TARGETS))
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if DISABLED.is_file():
+        return 0
+    try:
+        return sync(args.target, args.check)
+    except Exception as error:
+        print(
+            f"{args.target}: Unattached MCP configuration failed ({type(error).__name__}). Check local settings.",
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
