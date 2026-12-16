@@ -38,6 +38,11 @@
           "apply": "scripts/suno-mcp claude"
         },
         {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check claude",
+          "apply": "scripts/ptc-mcp claude"
+        },
+        {
           "name": "home AGENTS.md exclusion",
           "check": "scripts/claude-exclude-home-agents --check",
           "apply": "scripts/claude-exclude-home-agents"
@@ -65,6 +70,11 @@
           "name": "Suno MCP",
           "check": "scripts/suno-mcp --check codex",
           "apply": "scripts/suno-mcp codex"
+        },
+        {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check codex",
+          "apply": "scripts/ptc-mcp codex"
         }
       ]
     },
@@ -85,6 +95,11 @@
           "name": "Suno MCP",
           "check": "scripts/suno-mcp --check gemini",
           "apply": "scripts/suno-mcp gemini"
+        },
+        {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check gemini",
+          "apply": "scripts/ptc-mcp gemini"
         }
       ]
     },
@@ -105,6 +120,11 @@
           "name": "Suno MCP",
           "check": "scripts/suno-mcp --check cursor",
           "apply": "scripts/suno-mcp cursor"
+        },
+        {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check cursor",
+          "apply": "scripts/ptc-mcp cursor"
         },
         {
           "name": "project rules",
@@ -141,6 +161,11 @@
           "name": "Suno MCP",
           "check": "scripts/suno-mcp --check pi",
           "apply": "scripts/suno-mcp pi"
+        },
+        {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check pi",
+          "apply": "scripts/ptc-mcp pi"
         }
       ]
     },
@@ -160,6 +185,11 @@
           "name": "Suno MCP",
           "check": "scripts/suno-mcp --check hermes",
           "apply": "scripts/suno-mcp hermes"
+        },
+        {
+          "name": "PTC MCP",
+          "check": "scripts/ptc-mcp --check hermes",
+          "apply": "scripts/ptc-mcp hermes"
         }
       ]
     }

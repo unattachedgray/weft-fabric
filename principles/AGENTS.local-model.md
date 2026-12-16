@@ -64,6 +64,7 @@ Code guards enforce the bash rules below where installed, and the prose rules al
 - **Shared library files:** `~/dev/weft-fabric` is shared across all CLIs by symlink. Never edit `principles/*`, skills, or symlink wiring unilaterally without the owner's agreement.
 - **Self-serve first:** Never use the owner as a test runner. Exhaust self-serve checks before asking the owner to run or click anything; call on the owner only for preferences, taste, risk appetite, or actions that genuinely require them.
 - **Code graph:** When `codebase-memory` MCP is available for a repo, query it for structural lookups (definitions, callers, impact) before grepping.
+- **Programmatic Tool Calling (PTC):** When a task needs ≥3 chained/parallel read-only MCP or JSON-CLI lookups or bulky (>2–4 KB) intermediate results, batch and filter out-of-context using `wptc` (`ptc_discover`/`ptc_run` or `wptc run`) instead of sequential tool loops that fill your context window. Keep writes and mutations as direct tool calls. See the `programmatic-tool-calling` skill.
 
 ## 7. Honest & Direct Reporting
 

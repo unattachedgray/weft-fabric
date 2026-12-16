@@ -48,8 +48,9 @@ principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)
 cli-targets.json              every CLI's paths and optional instructions_source, as DATA
-tools/                        wsecret, wtask, wmachine, wfleet, updateall, hw-recorder, core-verify
+tools/                        wsecret, wtask, wmachine, wfleet, wptc (wptc-mcp), updateall, hw-recorder, core-verify
 scripts/agentsync             the convergence command
+scripts/ptc-mcp               wires wptc-mcp into each detected CLI's MCP config (enabled by default)
 scripts/install-cursor-rule.sh   Cursor's per-project wiring (agentsync runs it)
 scripts/guard-bash-check      CLI-neutral pre-execution shell guard (desktop capture, sudo, commit checks)
 scripts/commit-checks         the checks both hooks call: secrets, tty, docs
@@ -414,6 +415,15 @@ aborts the entire request if any selected name already exists, and reports only
 names and modes on read-back. `--replace` is the explicit overwrite gate.
 
 ---
+
+## Programmatic Tool Calling (`wptc`)
+
+Fabric ships `tools/wptc` (and symlink `tools/wptc-mcp`), a stdlib-only sandboxed Programmatic Tool Calling CLI and stdio MCP gateway, and wires it into Codex, Claude Code, Antigravity (the Gemini target), Cursor, Pi and Hermes via `scripts/ptc-mcp` on every sync.
+
+- Each script runs inside a `bwrap` sandbox (`--unshare-all`, `--clearenv`, empty `/home`, no network) communicating only over a Unix socket with the host-side broker.
+- The broker is **fail-closed read-only**: tools annotated `readOnlyHint: true` (and `destructiveHint != true`) or listed in the verified read-only catalog are allowed; mutations are denied and stay direct tool calls.
+- Optional machine-local controls: `~/.config/agents/wptc-policy.json` (`allow`/`deny` globs), `~/.config/agents/wptc-servers.json` (extra stdio MCP servers), or touch `~/.config/agents/ptc-mcp.disabled` to opt a box out of automatic MCP wiring.
+- Content-blind scalar telemetry (`tool_calls`, `raw_bytes`, `output_bytes`, `reduction_ratio`, `duration_ms`, server/tool names — never code, arguments, or outputs) appends to `~/.local/state/weft-ptc/metrics.jsonl` (`wptc stats`).
 
 ## Suno music tools
 

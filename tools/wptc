@@ -1,0 +1,1208 @@
+#!/usr/bin/env python3
+"""wptc — Sandboxed Programmatic Tool Calling (PTC) CLI and stdio MCP gateway.
+
+Lets any AI CLI batch, loop, join, and filter read-only MCP tool calls inside
+a bubblewrap (bwrap) sandbox out-of-context, returning only distilled stdout.
+
+Invoked as `wptc-mcp` (symlink), serves stdio JSON-RPC 2.0 MCP directly.
+Invoked as `wptc`, provides: discover | run | stats | doctor | mcp.
+
+Stdlib only (Python 3.11+, optional PyYAML for Hermes YAML config).
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+
+VERSION = "0.1.0"
+SELF_NAMES = {"wptc", "ptc", "wptc-mcp"}
+DEFAULT_TIMEOUT = 30
+MAX_TIMEOUT = 120
+DEFAULT_MAX_CALLS = 40
+MAX_CALLS_CAP = 100
+DEFAULT_MAX_OUTPUT = 16384
+MAX_OUTPUT_CAP = 65536
+UPSTREAM_INIT_TIMEOUT = 10.0
+
+# Verified read-only tools for known local MCP servers that do not emit
+# MCP tool annotations (`readOnlyHint`). Everything else fails closed unless
+# the server explicitly annotates `readOnlyHint: true` or the user adds an
+# allow rule in ~/.config/agents/wptc-policy.json.
+KNOWN_READONLY_TOOLS: dict[str, set[str]] = {
+    "weft-vault": {"vault_workspaces", "vault_search", "vault_list", "vault_get"},
+    "weft-vault-me": {"vault_workspaces", "vault_search", "vault_list", "vault_get"},
+    "codebase-memory": {
+        "search_graph", "query_graph", "trace_path", "get_code_snippet",
+        "get_graph_schema", "get_architecture", "search_code",
+        "list_projects", "index_status", "detect_changes",
+    },
+    "browser-tunnel": {"armed", "snapshot", "fetch", "read"},
+    "amm": {
+        "amm_status", "amm_list_models", "amm_inference_status",
+        "amm_quick_presets", "amm_studio_feed", "amm_studio_prompts",
+        "amm_studio_saved_settings", "amm_jobs", "amm_gpu_history",
+        "amm_gen_status", "amm_view_output", "amm_comfyui_nodes",
+        "amm_comfyui_models", "amm_bench_models", "amm_bench_console",
+        "amm_fleet_status", "amm_gpu_occupancy", "amm_capabilities",
+        "amm_api_read", "amm_idleq_list", "amm_idleq_log",
+    },
+    "rk2": {"loop_status", "loop_list", "loop_logs", "loop_history", "loop_check"},
+    "machine": {
+        "health_status", "health_history", "health_explain", "health_precision",
+        "quota", "quota_history", "quota_forecast", "quota_usage",
+        "routing_advise", "resources", "resources_history", "timeline",
+    },
+    "connectors": {"search_tools"},
+}
+
+MUTATING_SUBTOOL_PREFIXES = (
+    "create", "delete", "remove", "update", "write", "append", "send",
+    "post", "put", "patch", "modify", "trash", "move", "copy", "share",
+    "set_", "add_", "edit_", "insert", "replace", "clear", "batch_update",
+)
+
+SOURCE_FILES: dict[str, tuple[str, str]] = {
+    "claude": (".claude.json", "json"),
+    "codex": (".codex/config.toml", "toml"),
+    "gemini": (".gemini/config/mcp_config.json", "json"),
+    "agy": (".gemini/config/mcp_config.json", "json"),
+    "pi": ("AI/harnesses/homes/pi/mcp.json", "json"),
+    "pete": ("AI/harnesses/homes/pi/mcp.json", "json"),
+    "hermes": ("AI/harnesses/homes/hermes/config.yaml", "yaml"),
+    "cursor": (".cursor/mcp.json", "json"),
+}
+
+READ_ANNOT = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+
+def _state_dir() -> Path:
+    override = os.environ.get("WPTC_STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local/state"
+    return base / "weft-ptc"
+
+
+def _metrics_path() -> Path:
+    return _state_dir() / "metrics.jsonl"
+
+
+def _load_policy() -> dict[str, list[str]]:
+    path = Path(os.environ.get("WPTC_POLICY", "~/.config/agents/wptc-policy.json")).expanduser()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "allow": [str(x) for x in data.get("allow", []) if isinstance(x, str)],
+                "deny": [str(x) for x in data.get("deny", []) if isinstance(x, str)],
+            }
+    except (OSError, ValueError):
+        pass
+    return {"allow": [], "deny": []}
+
+
+def _matches_any(patterns: list[str], server: str, tool: str) -> bool:
+    fq = f"{server}/{tool}"
+    return any(fnmatch.fnmatchcase(fq, pat) for pat in patterns)
+
+
+def is_tool_allowed(
+    server: str,
+    tool: str,
+    meta: dict | None = None,
+    policy: dict[str, list[str]] | None = None,
+    args: dict | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed read-only policy gate."""
+    pol = policy or {"allow": [], "deny": []}
+    if _matches_any(pol.get("deny", []), server, tool):
+        return False, "denied by local policy"
+
+    ann = (meta or {}).get("annotations") or {}
+    if ann.get("destructiveHint") is True:
+        return False, "destructiveHint=true"
+    if ann.get("readOnlyHint") is False:
+        return False, "readOnlyHint=false"
+
+    # Special guard for Obot connectors meta-call_tool (blocks mutating subtools).
+    if server == "connectors" and tool == "call_tool":
+        sub = ""
+        if isinstance(args, dict):
+            sub = str(args.get("tool") or args.get("name") or args.get("tool_name") or "").lower()
+        if sub and any(sub.startswith(p) or f"_{p}" in sub for p in MUTATING_SUBTOOL_PREFIXES):
+            return False, f"mutating connector subtool '{sub}' denied"
+        return True, "connectors read-only meta-call"
+
+    if ann.get("readOnlyHint") is True:
+        return True, "annotated readOnlyHint=true"
+    if _matches_any(pol.get("allow", []), server, tool):
+        return True, "allowed by local policy"
+    if tool in KNOWN_READONLY_TOOLS.get(server, set()):
+        return True, "verified read-only catalog"
+    return False, "unannotated tool (fail-closed)"
+
+
+def _parse_config_file(path: Path, fmt: str) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        if fmt == "json":
+            data = json.loads(raw)
+            servers = data.get("mcpServers") or data.get("servers") or {}
+        elif fmt == "toml":
+            data = tomllib.loads(raw)
+            servers = data.get("mcp_servers") or {}
+        elif fmt == "yaml":
+            try:
+                import yaml  # type: ignore
+            except ModuleNotFoundError:
+                return {}
+            data = yaml.safe_load(raw) or {}
+            servers = data.get("mcp_servers") or data.get("mcpServers") or {}
+        else:
+            return {}
+    except Exception:
+        return {}
+    return servers if isinstance(servers, dict) else {}
+
+
+def _normalize_server_entry(name: str, entry: object) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("disabled") is True or entry.get("enabled") is False:
+        return None
+    cmd = entry.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None  # HTTP/SSE remote server — not a local stdio server
+    args = entry.get("args") or []
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return None
+    env = entry.get("env") or {}
+    if not isinstance(env, dict):
+        env = {}
+    env_clean = {str(k): str(v) for k, v in env.items() if v is not None}
+    resolved = shutil.which(cmd) or (cmd if Path(cmd).expanduser().is_file() else None)
+    if not resolved:
+        return None
+    return {
+        "name": name,
+        "command": str(Path(resolved).expanduser()),
+        "args": list(args),
+        "env": env_clean,
+    }
+
+
+def discover_servers(
+    source: str = "auto",
+    allow_private: bool = False,
+    config_file: str | None = None,
+) -> dict[str, dict]:
+    """Discover configured local stdio MCP servers for this host/CLI."""
+    home = Path.home()
+    candidates: list[tuple[Path, str]] = []
+    if config_file:
+        p = Path(config_file).expanduser()
+        fmt = "toml" if p.suffix == ".toml" else ("yaml" if p.suffix in (".yml", ".yaml") else "json")
+        candidates.append((p, fmt))
+    else:
+        env_cfg = os.environ.get("WPTC_SERVERS")
+        if env_cfg:
+            candidates.append((Path(env_cfg).expanduser(), "json"))
+        else:
+            candidates.append((home / ".config/agents/wptc-servers.json", "json"))
+            if source in SOURCE_FILES:
+                rel, fmt = SOURCE_FILES[source]
+                candidates.append((home / rel, fmt))
+            else:
+                for key in ("claude", "codex", "gemini", "pi", "hermes", "cursor"):
+                    rel, fmt = SOURCE_FILES[key]
+                    candidates.append((home / rel, fmt))
+
+    include_private = allow_private or source in ("pi", "pete")
+    found: dict[str, dict] = {}
+    for path, fmt in candidates:
+        raw_servers = _parse_config_file(path, fmt)
+        for name, entry in raw_servers.items():
+            if not isinstance(name, str) or name in SELF_NAMES or name in found:
+                continue
+            if name == "weft-vault-me" and not include_private:
+                continue
+            norm = _normalize_server_entry(name, entry)
+            if norm:
+                found[name] = norm
+    return found
+
+
+class McpStdioClient:
+    """Minimal stdlib JSON-RPC 2.0 client over stdio for one MCP server."""
+
+    def __init__(self, spec: dict, timeout: float = 15.0):
+        self.spec = spec
+        self.timeout = timeout
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._tools_cache: list[dict] | None = None
+
+    def _start(self) -> None:
+        if self._proc and self._proc.poll() is None:
+            return
+        env = dict(os.environ)
+        env.update(self.spec.get("env") or {})
+        self._proc = subprocess.Popen(
+            [self.spec["command"], *self.spec.get("args", [])],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "wptc", "version": VERSION},
+            },
+            timeout=min(self.timeout, UPSTREAM_INIT_TIMEOUT),
+        )
+        self._notify("notifications/initialized", {})
+
+    def _notify(self, method: str, params: dict) -> None:
+        assert self._proc and self._proc.stdin
+        self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
+        self._proc.stdin.flush()
+
+    def _read_line_with_timeout(self, timeout: float) -> str:
+        assert self._proc and self._proc.stdout
+        result: list[str] = []
+        err: list[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                assert self._proc and self._proc.stdout
+                result.append(self._proc.stdout.readline())
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            raise TimeoutError(f"MCP server '{self.spec['name']}' timed out after {timeout:.1f}s")
+        if err:
+            raise err[0]
+        return result[0] if result else ""
+
+    def _rpc(self, method: str, params: dict, timeout: float | None = None) -> dict:
+        assert self._proc and self._proc.stdin
+        req_id = self._next_id
+        self._next_id += 1
+        self._proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n"
+        )
+        self._proc.stdin.flush()
+        deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"MCP server '{self.spec['name']}' timed out waiting for {method}")
+            line = self._read_line_with_timeout(rem)
+            if not line:
+                raise RuntimeError(f"MCP server '{self.spec['name']}' closed stdout unexpectedly")
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                msg = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                e = msg["error"]
+                raise RuntimeError(f"MCP error from {self.spec['name']}: {e.get('message', e)}")
+            return msg.get("result") or {}
+
+    def list_tools(self) -> list[dict]:
+        with self._lock:
+            if self._tools_cache is not None:
+                return self._tools_cache
+            self._start()
+            res = self._rpc("tools/list", {})
+            self._tools_cache = res.get("tools") or []
+            return self._tools_cache
+
+    def call_tool(self, name: str, arguments: dict, timeout: float | None = None) -> tuple[object, int, bool]:
+        with self._lock:
+            self._start()
+            res = self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+            raw_bytes = len(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            is_err = bool(res.get("isError"))
+            content = res.get("content") or []
+            if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+                text = content[0].get("text", "")
+                try:
+                    return json.loads(text), raw_bytes, is_err
+                except (ValueError, TypeError):
+                    return text, raw_bytes, is_err
+            if isinstance(content, list) and all(c.get("type") == "text" for c in content):
+                joined = "\n".join(c.get("text", "") for c in content)
+                try:
+                    return json.loads(joined), raw_bytes, is_err
+                except (ValueError, TypeError):
+                    return joined, raw_bytes, is_err
+            return res, raw_bytes, is_err
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if not proc:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+
+# Embedded stdlib helper copied read-only into the bwrap sandbox.
+SANDBOX_PTC_MODULE = r'''"""Sandboxed PTC client module — talks ONLY to host broker over Unix socket."""
+import json
+import os
+import socket
+
+_SOCK_PATH = os.environ.get("PTC_SOCK", "/run/ptc-sock/broker.sock")
+
+
+def _request(payload):
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(_SOCK_PATH)
+        s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise RuntimeError("empty response from PTC broker")
+    resp = json.loads(raw)
+    if not resp.get("ok"):
+        raise RuntimeError(resp.get("error") or "PTC broker error")
+    return resp.get("result")
+
+
+def servers():
+    return _request({"op": "servers"})
+
+
+def tools(server=None, query=None, include_schema=False):
+    return _request({
+        "op": "tools",
+        "server": server,
+        "query": query,
+        "include_schema": bool(include_schema),
+    })
+
+
+def call(server, tool, **kwargs):
+    return _request({"op": "call", "server": server, "tool": tool, "arguments": kwargs})
+
+
+def call_many(calls):
+    """Execute a list of (server, tool, kwargs_dict) tuples concurrently."""
+    norm = []
+    for item in calls:
+        if isinstance(item, dict):
+            norm.append({
+                "server": item["server"],
+                "tool": item["tool"],
+                "arguments": item.get("arguments") or {},
+            })
+        else:
+            s, t = item[0], item[1]
+            a = item[2] if len(item) > 2 and item[2] is not None else {}
+            norm.append({"server": s, "tool": t, "arguments": a})
+    return _request({"op": "call_many", "calls": norm})
+
+
+class _ServerProxy:
+    def __init__(self, server_name):
+        self._server = server_name
+
+    def __getattr__(self, tool_name):
+        def _invoke(**kwargs):
+            return call(self._server, tool_name, **kwargs)
+        _invoke.__name__ = tool_name
+        return _invoke
+
+
+class _PtcNamespace:
+    servers = staticmethod(servers)
+    tools = staticmethod(tools)
+    call = staticmethod(call)
+    call_many = staticmethod(call_many)
+
+    def __getattr__(self, attr):
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        # Map Python-identifier underscores back to hyphenated server names if needed.
+        avail = set(servers())
+        if attr in avail:
+            return _ServerProxy(attr)
+        hyphen = attr.replace("_", "-")
+        if hyphen in avail:
+            return _ServerProxy(hyphen)
+        return _ServerProxy(attr)
+
+
+ptc = _PtcNamespace()
+'''
+
+SANDBOX_RUNNER_SCRIPT = r'''import collections
+import itertools
+import json
+import math
+import re
+import statistics
+import sys
+
+sys.path.insert(0, "/run/ptc-lib")
+from ptc import ptc, call, call_many, servers, tools
+
+with open("/run/ptc-lib/script.py", "r", encoding="utf-8") as _f:
+    _code = _f.read()
+
+_ns = {
+    "__name__": "__main__",
+    "ptc": ptc,
+    "call": call,
+    "call_many": call_many,
+    "servers": servers,
+    "tools": tools,
+    "json": json,
+    "re": re,
+    "math": math,
+    "collections": collections,
+    "itertools": itertools,
+    "statistics": statistics,
+}
+exec(compile(_code, "<ptc-script>", "exec"), _ns)
+'''
+
+
+class PtcBroker:
+    """Host-side broker enforcing read-only policy, budgets, and telemetry."""
+
+    def __init__(
+        self,
+        servers: dict[str, dict],
+        policy: dict[str, list[str]],
+        max_calls: int = DEFAULT_MAX_CALLS,
+        call_timeout: float = 15.0,
+    ):
+        self.servers = servers
+        self.policy = policy
+        self.max_calls = max_calls
+        self.call_timeout = call_timeout
+        self._clients: dict[str, McpStdioClient] = {}
+        self._clients_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self.tool_calls = 0
+        self.denied_calls = 0
+        self.raw_bytes = 0
+        self.used_servers: set[str] = set()
+        self.used_tools: list[str] = []
+
+    def _client_for(self, server: str) -> McpStdioClient:
+        if server not in self.servers:
+            raise KeyError(f"Unknown or unavailable MCP server '{server}'. Available: {sorted(self.servers)}")
+        with self._clients_lock:
+            cli = self._clients.get(server)
+            if cli is None:
+                cli = McpStdioClient(self.servers[server], timeout=self.call_timeout)
+                self._clients[server] = cli
+            return cli
+
+    def discover_tools(
+        self,
+        server: str | None = None,
+        query: str | None = None,
+        include_schema: bool = False,
+        include_denied: bool = False,
+    ) -> list[dict]:
+        targets = [server] if server else sorted(self.servers)
+        q = (query or "").strip().lower()
+        out: list[dict] = []
+        for srv in targets:
+            if srv not in self.servers:
+                continue
+            try:
+                tools = self._client_for(srv).list_tools()
+            except Exception as exc:
+                if include_denied:
+                    out.append({"server": srv, "error": str(exc)})
+                continue
+            for t in tools:
+                name = t.get("name", "")
+                desc = t.get("description", "")
+                allowed, reason = is_tool_allowed(srv, name, t, self.policy)
+                if not allowed and not include_denied:
+                    continue
+                if q and q not in srv.lower() and q not in name.lower() and q not in desc.lower():
+                    continue
+                entry: dict[str, object] = {
+                    "server": srv,
+                    "tool": name,
+                    "description": desc,
+                    "allowed": allowed,
+                    "policy": reason,
+                }
+                if include_schema:
+                    entry["inputSchema"] = t.get("inputSchema") or {}
+                out.append(entry)
+        return out
+
+    def _invoke_one(self, server: str, tool: str, arguments: dict) -> object:
+        cli = self._client_for(server)
+        tools = cli.list_tools()
+        meta = next((t for t in tools if t.get("name") == tool), None)
+        if meta is None:
+            raise KeyError(f"Unknown tool '{tool}' on server '{server}'")
+        allowed, reason = is_tool_allowed(server, tool, meta, self.policy, args=arguments)
+        if not allowed:
+            with self._stats_lock:
+                self.denied_calls += 1
+            raise PermissionError(
+                f"PTC read-only gate denied {server}/{tool} ({reason}). "
+                "Run mutations as direct tool calls."
+            )
+        with self._stats_lock:
+            if self.tool_calls >= self.max_calls:
+                raise RuntimeError(f"PTC max_calls limit reached ({self.max_calls})")
+            self.tool_calls += 1
+            self.used_servers.add(server)
+            fq = f"{server}/{tool}"
+            if fq not in self.used_tools:
+                self.used_tools.append(fq)
+        result, raw_bytes, is_err = cli.call_tool(tool, arguments or {}, timeout=self.call_timeout)
+        with self._stats_lock:
+            self.raw_bytes += raw_bytes
+        if is_err:
+            raise RuntimeError(f"{server}/{tool} returned error: {result}")
+        return result
+
+    def handle_request(self, req: dict) -> dict:
+        op = req.get("op")
+        try:
+            if op == "servers":
+                return {"ok": True, "result": sorted(self.servers)}
+            if op == "tools":
+                res = self.discover_tools(
+                    server=req.get("server"),
+                    query=req.get("query"),
+                    include_schema=bool(req.get("include_schema", False)),
+                )
+                return {"ok": True, "result": res}
+            if op == "call":
+                res = self._invoke_one(
+                    str(req["server"]),
+                    str(req["tool"]),
+                    req.get("arguments") or {},
+                )
+                return {"ok": True, "result": res}
+            if op == "call_many":
+                calls = req.get("calls") or []
+                if not isinstance(calls, list):
+                    raise ValueError("calls must be a list")
+                if len(calls) > self.max_calls:
+                    raise ValueError(f"call_many batch ({len(calls)}) exceeds max_calls ({self.max_calls})")
+                with ThreadPoolExecutor(max_workers=min(6, max(1, len(calls)))) as pool:
+                    futs = [
+                        pool.submit(
+                            self._invoke_one,
+                            str(c["server"]),
+                            str(c["tool"]),
+                            c.get("arguments") or {},
+                        )
+                        for c in calls
+                    ]
+                    results = [f.result() for f in futs]
+                return {"ok": True, "result": results}
+            return {"ok": False, "error": f"Unknown broker op: {op!r}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def close(self) -> None:
+        with self._clients_lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for cli in clients:
+            cli.close()
+
+
+def _serve_broker_socket(sock_path: Path, broker: PtcBroker, stop_event: threading.Event) -> threading.Thread:
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _handle_conn(conn: socket.socket) -> None:
+        try:
+            chunks: list[bytes] = []
+            while True:
+                buf = conn.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if not raw:
+                return
+            req = json.loads(raw)
+            resp = broker.handle_request(req)
+            conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+    def _loop() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def _bwrap_base_args(bwrap: str) -> list[str]:
+    cmd = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"]
+    for p in ("/lib", "/lib64", "/bin", "/sbin"):
+        if os.path.islink(p):
+            cmd += ["--symlink", os.readlink(p), p]
+        elif os.path.isdir(p):
+            cmd += ["--ro-bind", p, p]
+    if os.path.isdir("/etc/alternatives"):
+        cmd += ["--ro-bind", "/etc/alternatives", "/etc/alternatives"]
+    return cmd
+
+
+def _build_bwrap_cmd(lib_dir: Path, sock_dir: Path) -> list[str]:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise RuntimeError(
+            "bwrap (bubblewrap) is required for sandboxed PTC execution. "
+            "Install bubblewrap (apt/dnf/pacman) or run with --unsafe-no-sandbox locally."
+        )
+    cmd = _bwrap_base_args(bwrap)
+    py_exe = sys.executable if sys.executable.startswith(("/usr/", "/bin/")) else "/usr/bin/python3"
+    cmd += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/home",
+        "--ro-bind", str(lib_dir), "/run/ptc-lib",
+        "--bind", str(sock_dir), "/run/ptc-sock",
+        "--chdir", "/tmp",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/home",
+        "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        "--setenv", "PTC_SOCK", "/run/ptc-sock/broker.sock",
+        py_exe,
+        "/run/ptc-lib/runner.py",
+    ]
+    return cmd
+
+
+def _record_metric(entry: dict) -> None:
+    """Append content-blind scalar telemetry (never code, args, or outputs)."""
+    path = _metrics_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def run_ptc_script(
+    code: str,
+    source: str = "auto",
+    timeout: int = DEFAULT_TIMEOUT,
+    max_calls: int = DEFAULT_MAX_CALLS,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT,
+    allow_private: bool = False,
+    config_file: str | None = None,
+    unsafe_no_sandbox: bool = False,
+) -> dict:
+    timeout = max(1, min(int(timeout), MAX_TIMEOUT))
+    max_calls = max(1, min(int(max_calls), MAX_CALLS_CAP))
+    max_output_bytes = max(256, min(int(max_output_bytes), MAX_OUTPUT_CAP))
+
+    servers = discover_servers(source=source, allow_private=allow_private, config_file=config_file)
+    policy = _load_policy()
+    broker = PtcBroker(servers=servers, policy=policy, max_calls=max_calls, call_timeout=min(20.0, float(timeout)))
+    stop_event = threading.Event()
+    t0 = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="wptc-") as tmp:
+        tmp_path = Path(tmp)
+        lib_dir = tmp_path / "lib"
+        sock_dir = tmp_path / "sock"
+        lib_dir.mkdir(mode=0o755)
+        sock_dir.mkdir(mode=0o700)
+        (lib_dir / "ptc.py").write_text(SANDBOX_PTC_MODULE, encoding="utf-8")
+        (lib_dir / "script.py").write_text(code, encoding="utf-8")
+        sock_path = sock_dir / "broker.sock"
+        broker_thread = _serve_broker_socket(sock_path, broker, stop_event)
+
+        sandbox_mode = "bwrap"
+        try:
+            if unsafe_no_sandbox:
+                sandbox_mode = "none"
+                runner = SANDBOX_RUNNER_SCRIPT.replace("/run/ptc-lib", str(lib_dir))
+                (lib_dir / "runner.py").write_text(runner, encoding="utf-8")
+                cmd = [sys.executable, str(lib_dir / "runner.py")]
+                env = {
+                    "PATH": "/usr/bin:/bin",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PTC_SOCK": str(sock_path),
+                }
+            else:
+                (lib_dir / "runner.py").write_text(SANDBOX_RUNNER_SCRIPT, encoding="utf-8")
+                cmd = _build_bwrap_cmd(lib_dir, sock_dir)
+                env = None
+
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            ok = proc.returncode == 0
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            stderr = f"TimeoutError: PTC script exceeded {timeout}s limit"
+            ok = False
+            exit_code = 124
+        finally:
+            stop_event.set()
+            broker_thread.join(timeout=1.0)
+            broker.close()
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    raw_stdout_bytes = len(stdout.encode("utf-8"))
+    truncated = False
+    if raw_stdout_bytes > max_output_bytes:
+        stdout = stdout.encode("utf-8")[:max_output_bytes].decode("utf-8", errors="ignore") + "\n...[truncated]"
+        truncated = True
+    output_bytes = len(stdout.encode("utf-8"))
+    reduction_ratio = round(broker.raw_bytes / max(1, output_bytes), 2) if broker.raw_bytes else 0.0
+
+    metric = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source": source,
+        "ok": ok,
+        "duration_ms": duration_ms,
+        "tool_calls": broker.tool_calls,
+        "denied_calls": broker.denied_calls,
+        "servers": sorted(broker.used_servers),
+        "tools": broker.used_tools,
+        "raw_bytes": broker.raw_bytes,
+        "output_bytes": output_bytes,
+        "reduction_ratio": reduction_ratio,
+        "sandbox": sandbox_mode,
+    }
+    _record_metric(metric)
+
+    return {
+        "ok": ok,
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": truncated,
+        "stats": {
+            "tool_calls": broker.tool_calls,
+            "denied_calls": broker.denied_calls,
+            "raw_bytes": broker.raw_bytes,
+            "output_bytes": output_bytes,
+            "reduction_ratio": reduction_ratio,
+            "duration_ms": duration_ms,
+            "sandbox": sandbox_mode,
+        },
+    }
+
+
+def read_stats(limit: int = 100) -> dict:
+    path = _metrics_path()
+    rows: list[dict] = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    recent = rows[-limit:] if limit > 0 else rows
+    total_raw = sum(int(r.get("raw_bytes", 0)) for r in recent)
+    total_out = sum(int(r.get("output_bytes", 0)) for r in recent)
+    total_calls = sum(int(r.get("tool_calls", 0)) for r in recent)
+    combos: dict[str, int] = {}
+    for r in recent:
+        key = " + ".join(sorted(r.get("tools") or []))
+        if key:
+            combos[key] = combos.get(key, 0) + 1
+    top_combos = sorted(combos.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    return {
+        "metrics_file": str(path),
+        "total_runs": len(rows),
+        "sampled_runs": len(recent),
+        "ok_runs": sum(1 for r in recent if r.get("ok")),
+        "total_tool_calls": total_calls,
+        "total_denied_calls": sum(int(r.get("denied_calls", 0)) for r in recent),
+        "total_raw_bytes": total_raw,
+        "total_output_bytes": total_out,
+        "overall_reduction_ratio": round(total_raw / max(1, total_out), 2) if total_raw else 0.0,
+        "top_tool_patterns": [{"pattern": k, "count": v} for k, v in top_combos],
+    }
+
+
+def run_doctor(source: str = "auto", config_file: str | None = None) -> dict:
+    servers = discover_servers(source=source, config_file=config_file)
+    policy = _load_policy()
+    broker = PtcBroker(servers=servers, policy=policy, call_timeout=8.0)
+    try:
+        items = broker.discover_tools(include_denied=True)
+    finally:
+        broker.close()
+    by_server: dict[str, dict[str, int]] = {}
+    for srv in sorted(servers):
+        by_server[srv] = {"allowed": 0, "denied": 0, "errors": 0}
+    for it in items:
+        s = it["server"]
+        if "error" in it:
+            by_server[s]["errors"] += 1
+        elif it.get("allowed"):
+            by_server[s]["allowed"] += 1
+        else:
+            by_server[s]["denied"] += 1
+    bwrap = shutil.which("bwrap")
+    bwrap_ok = False
+    if bwrap:
+        try:
+            r = subprocess.run(
+                [*_bwrap_base_args(bwrap), "--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true"],
+                capture_output=True,
+                timeout=5,
+            )
+            bwrap_ok = r.returncode == 0
+        except Exception:
+            bwrap_ok = False
+    return {
+        "version": VERSION,
+        "source": source,
+        "bwrap_path": bwrap,
+        "bwrap_ok": bwrap_ok,
+        "metrics_file": str(_metrics_path()),
+        "servers": by_server,
+    }
+
+
+# ---------------------------------------------------------------- MCP server
+
+def _schema(props: dict, required: tuple[str, ...] = ()) -> dict:
+    return {
+        "type": "object",
+        "properties": props,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+def serve_mcp(source: str = "auto", config_file: str | None = None) -> int:
+    tools_spec = [
+        {
+            "name": "ptc_discover",
+            "description": (
+                "Discover locally configured MCP servers and their allowed read-only tools "
+                "for Programmatic Tool Calling (PTC) scripts without loading every schema into context."
+            ),
+            "inputSchema": _schema({
+                "server": {"type": "string", "description": "Optional MCP server name filter (e.g. rk2, machine, codebase-memory, weft-vault)."},
+                "query": {"type": "string", "description": "Optional substring filter over server, tool name, or description."},
+                "include_schema": {"type": "boolean", "default": False, "description": "Include full JSON inputSchema for matching tools."},
+            }),
+            "annotations": READ_ANNOT,
+        },
+        {
+            "name": "ptc_run",
+            "description": (
+                "Execute a Python script inside a bubblewrap (bwrap) sandbox with read-only access "
+                "to local MCP servers via pre-imported `ptc` (ptc.call, ptc.call_many, ptc.<server>.<tool>, "
+                "ptc.servers, ptc.tools). Use to batch >=3 read-only lookups or filter bulky payloads out-of-context."
+            ),
+            "inputSchema": _schema({
+                "code": {"type": "string", "description": "Python 3 script using pre-imported `ptc`, `call`, `call_many`, `json`, `re`, `math`, `statistics`. Print only the distilled result."},
+                "timeout": {"type": "integer", "default": DEFAULT_TIMEOUT, "description": f"Max wall-clock seconds (1..{MAX_TIMEOUT})."},
+                "max_calls": {"type": "integer", "default": DEFAULT_MAX_CALLS, "description": f"Max upstream MCP calls (1..{MAX_CALLS_CAP})."},
+                "max_output_bytes": {"type": "integer", "default": DEFAULT_MAX_OUTPUT, "description": f"Max stdout bytes returned (256..{MAX_OUTPUT_CAP})."},
+            }, required=("code",)),
+            "annotations": READ_ANNOT,
+        },
+        {
+            "name": "ptc_stats",
+            "description": "Return content-blind PTC usage and byte-reduction telemetry (counts, ratios, recurring tool patterns).",
+            "inputSchema": _schema({
+                "limit": {"type": "integer", "default": 100, "description": "Recent runs to aggregate."},
+            }),
+            "annotations": READ_ANNOT,
+        },
+    ]
+
+    def handle(msg: dict) -> dict:
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            return {
+                "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "wptc", "version": VERSION},
+            }
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": tools_spec}
+        if method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            try:
+                if name == "ptc_discover":
+                    servers = discover_servers(source=source, config_file=config_file)
+                    broker = PtcBroker(servers=servers, policy=_load_policy(), call_timeout=10.0)
+                    try:
+                        items = broker.discover_tools(
+                            server=args.get("server"),
+                            query=args.get("query"),
+                            include_schema=bool(args.get("include_schema", False)),
+                        )
+                    finally:
+                        broker.close()
+                    payload = {"servers": sorted(servers), "tools": items}
+                    failed = False
+                elif name == "ptc_run":
+                    if not isinstance(args.get("code"), str) or not args["code"].strip():
+                        raise ValueError("`code` must be a non-empty Python script string")
+                    payload = run_ptc_script(
+                        code=args["code"],
+                        source=source,
+                        timeout=args.get("timeout", DEFAULT_TIMEOUT),
+                        max_calls=args.get("max_calls", DEFAULT_MAX_CALLS),
+                        max_output_bytes=args.get("max_output_bytes", DEFAULT_MAX_OUTPUT),
+                        config_file=config_file,
+                    )
+                    failed = not payload.get("ok", False)
+                elif name == "ptc_stats":
+                    payload = read_stats(limit=int(args.get("limit", 100)))
+                    failed = False
+                else:
+                    raise KeyError(f"Unknown tool {name!r}")
+            except Exception as exc:
+                payload = {"error": str(exc), "error_type": type(exc).__name__}
+                failed = True
+            return {
+                "content": [{"type": "text", "text": json.dumps(payload, indent=1, ensure_ascii=False)}],
+                "isError": failed,
+            }
+        raise KeyError(f"Unknown method {method!r}")
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = None
+        try:
+            msg = json.loads(line)
+            if "id" not in msg:
+                continue
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
+        except Exception as exc:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {
+                    "code": -32601 if isinstance(exc, KeyError) else -32000,
+                    "message": str(exc),
+                },
+            }
+        sys.stdout.write(json.dumps(reply, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    invoked = os.path.basename(sys.argv[0])
+    if invoked == "wptc-mcp":
+        p = argparse.ArgumentParser(prog="wptc-mcp", description="Stdio MCP server for wptc.")
+        p.add_argument("--source", default="auto", help="CLI MCP config source (claude|codex|gemini|pi|hermes|cursor|auto).")
+        p.add_argument("--config", default=None, help="Explicit MCP servers JSON/TOML/YAML config file.")
+        ns = p.parse_args(argv)
+        return serve_mcp(source=ns.source, config_file=ns.config)
+
+    parser = argparse.ArgumentParser(prog="wptc", description="Sandboxed Programmatic Tool Calling (PTC) CLI & MCP gateway.")
+    parser.add_argument("--version", action="version", version=f"wptc {VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_disc = sub.add_parser("discover", help="List discovered MCP servers and allowed read-only tools.")
+    p_disc.add_argument("--source", default="auto")
+    p_disc.add_argument("--config", default=None)
+    p_disc.add_argument("--server", default=None)
+    p_disc.add_argument("--query", default=None)
+    p_disc.add_argument("--schema", action="store_true")
+    p_disc.add_argument("--all", action="store_true", help="Include denied tools with policy reasons.")
+
+    p_run = sub.add_parser("run", help="Run a Python PTC script inside a bwrap sandbox.")
+    p_run.add_argument("-c", "--code", default=None, help="Inline Python script.")
+    p_run.add_argument("-f", "--file", default=None, help="Python script file path.")
+    p_run.add_argument("--source", default="auto")
+    p_run.add_argument("--config", default=None)
+    p_run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    p_run.add_argument("--max-calls", type=int, default=DEFAULT_MAX_CALLS)
+    p_run.add_argument("--max-output", type=int, default=DEFAULT_MAX_OUTPUT)
+    p_run.add_argument("--allow-private", action="store_true")
+    p_run.add_argument("--unsafe-no-sandbox", action="store_true")
+    p_run.add_argument("--json", action="store_true", help="Emit full JSON envelope including stats.")
+
+    p_stats = sub.add_parser("stats", help="Show content-blind PTC telemetry and byte savings.")
+    p_stats.add_argument("--limit", type=int, default=100)
+
+    p_doc = sub.add_parser("doctor", help="Check sandbox readiness, servers, and policy counts.")
+    p_doc.add_argument("--source", default="auto")
+    p_doc.add_argument("--config", default=None)
+
+    p_mcp = sub.add_parser("mcp", help="Run stdio JSON-RPC 2.0 MCP server.")
+    p_mcp.add_argument("--source", default="auto")
+    p_mcp.add_argument("--config", default=None)
+
+    ns = parser.parse_args(argv)
+    if ns.cmd == "mcp":
+        return serve_mcp(source=ns.source, config_file=ns.config)
+    if ns.cmd == "discover":
+        servers = discover_servers(source=ns.source, config_file=ns.config)
+        broker = PtcBroker(servers=servers, policy=_load_policy(), call_timeout=10.0)
+        try:
+            items = broker.discover_tools(
+                server=ns.server,
+                query=ns.query,
+                include_schema=ns.schema,
+                include_denied=ns.all,
+            )
+        finally:
+            broker.close()
+        print(json.dumps({"servers": sorted(servers), "tools": items}, indent=2, ensure_ascii=False))
+        return 0
+    if ns.cmd == "run":
+        if ns.code is not None:
+            code = ns.code
+        elif ns.file is not None:
+            code = Path(ns.file).read_text(encoding="utf-8")
+        elif not sys.stdin.isatty():
+            code = sys.stdin.read()
+        else:
+            parser.error("Provide -c CODE, -f FILE, or pipe script on stdin.")
+            return 2
+        res = run_ptc_script(
+            code=code,
+            source=ns.source,
+            timeout=ns.timeout,
+            max_calls=ns.max_calls,
+            max_output_bytes=ns.max_output,
+            allow_private=ns.allow_private,
+            config_file=ns.config,
+            unsafe_no_sandbox=ns.unsafe_no_sandbox,
+        )
+        if ns.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res["stdout"]:
+                sys.stdout.write(res["stdout"])
+                if not res["stdout"].endswith("\n"):
+                    sys.stdout.write("\n")
+            if res["stderr"]:
+                sys.stderr.write(res["stderr"])
+                if not res["stderr"].endswith("\n"):
+                    sys.stderr.write("\n")
+        return 0 if res["ok"] else (res["exit_code"] or 1)
+    if ns.cmd == "stats":
+        print(json.dumps(read_stats(limit=ns.limit), indent=2, ensure_ascii=False))
+        return 0
+    if ns.cmd == "doctor":
+        print(json.dumps(run_doctor(source=ns.source, config_file=ns.config), indent=2, ensure_ascii=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -102,6 +102,8 @@ tools/            symlinked into ~/.local/bin by agentsync
   wfleet          which machines are converged, and sync them
   wremote         behind wagent mesh/wake/run/update/vault-heal: ssh mesh, WoL/WoWLAN wake,
                   run anywhere, fleet updates, vault self-heal (FLEET.md)
+  wptc, wptc-mcp  sandboxed Programmatic Tool Calling (PTC) CLI and stdio MCP gateway
+                  (bwrap read-only broker over each CLI's local MCP servers; wired by scripts/ptc-mcp)
   updateall       update every package manager present (apt/dnf/pacman/paru/yay/
                   snap/flatpak/npm/pipx/brew/fwupd); only firmware and release
                   upgrades ask

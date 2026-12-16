@@ -187,6 +187,10 @@
       "author": "a web page or its site"
     },
     {
+      "tool": "mcp__wptc__*",
+      "author": "sandboxed PTC script output from local MCP servers"
+    },
+    {
       "tool": "mcp__*",
       "author": "the {server} server"
     },

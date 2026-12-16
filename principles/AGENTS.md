@@ -71,6 +71,10 @@ Serious research includes the `reddit-research` skill, as one labeled layer of p
 
 For structural questions (where is X defined, who calls Y, what does a change touch), query a code graph before grepping when your CLI can reach one. One graph per project: `codebase-memory` MCP for code-centred projects, Graphify for doc-centred ones or CLIs without that server. Before major work, index the tree you are in, since a new worktree or merge is a different tree, and give a project with no graph the right one before starting. Record the choice in the project's AGENTS.md or CLAUDE.md.
 
+## Programmatic Tool Calling (PTC)
+
+PTC is a native development approach across all CLIs and machines. When a task needs ≥3 chained or parallel read-only lookups, loops over items, or would pull bulky (>2–4 KB) intermediate MCP/CLI payloads into context, batch and filter out-of-context in code rather than spending sequential tool turns: use `wptc` (`wptc-mcp` tools `ptc_discover`/`ptc_run`, or CLI `wptc run`) for sandboxed read-only MCP batching, Antigravity `run_workflow` for multi-agent Python fan-outs, or a local `python3` script over pure-JSON CLIs (`rk2`, `clim --json`, `wtask`). Keep state mutations and destructive actions as direct tool calls so normal approvals and guard hooks apply. See the `programmatic-tool-calling` skill.
+
 ## Vocabulary
 
 - **blog/docs** = unattached.me, in three kinds: **article** (`/doc/<slug>`, `unattached-article` skill), **blog post** (imported from the owner's Facebook, or written in the owner-only `/write` editor, where either kind can be edited), **news** (`/news`).
