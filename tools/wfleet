@@ -36,10 +36,20 @@ RELEASE = Path(__file__).resolve().parents[1] / "fabric-release.json"
 PROBE = r"""
 set -u
 export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:/opt/homebrew/bin:$PATH"
-t=$(systemctl --user is-active weft-fabric-sync.timer 2>/dev/null || true)
-if [ -z "$t" ] || [ "$t" = inactive ]; then
-  legacy=$(systemctl --user is-active agentsync.timer 2>/dev/null || true)
-  [ -z "$legacy" ] || t="legacy-$legacy"
+t=""
+if command -v systemctl >/dev/null 2>&1; then
+  t=$(systemctl --user is-active weft-fabric-sync.timer 2>/dev/null || true)
+  if [ -z "$t" ] || [ "$t" = inactive ]; then
+    legacy=$(systemctl --user is-active agentsync.timer 2>/dev/null || true)
+    [ -z "$legacy" ] || t="legacy-$legacy"
+  fi
+elif [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
+  if launchctl print "gui/$(id -u)/me.unattached.weft-fabric-sync" >/dev/null 2>&1 \
+     || launchctl list me.unattached.weft-fabric-sync >/dev/null 2>&1; then
+    t=active
+  elif [ -f "$HOME/Library/LaunchAgents/me.unattached.weft-fabric-sync.plist" ]; then
+    t=inactive
+  fi
 fi
 printf '{"timer":"%s","agentsync":' "${t:-none}"
 repo=~/dev/weft-fabric
@@ -175,6 +185,7 @@ def cmd_sync() -> int:
         # The first sync after the rebrand migrates the checkout in place and
         # leaves a compatibility symlink for already-running sessions.
         cmd = r'''set -eu
+export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:$PATH"
 old="$HOME/dev/claude-skills"
 new="$HOME/dev/weft-fabric"
 if [ ! -e "$new" ] && [ -d "$old/.git" ] && [ ! -L "$old" ]; then
@@ -186,7 +197,13 @@ repo="$new"
 # Preserve a working authenticated remote. Leaf machines need no GitHub
 # credential because the content plane is public; fall back to HTTPS when an
 # owner-host SSH remote is not usable there.
-if ! timeout 15 git -C "$repo" ls-remote origin HEAD >/dev/null 2>&1; then
+_to=""
+if command -v timeout >/dev/null 2>&1; then
+  _to="timeout 15"
+elif command -v gtimeout >/dev/null 2>&1; then
+  _to="gtimeout 15"
+fi
+if ! GIT_TERMINAL_PROMPT=0 $_to git -C "$repo" ls-remote origin HEAD >/dev/null 2>&1; then
   git -C "$repo" remote set-url origin https://github.com/unattachedgray/weft-fabric
 fi
 # An older checkout may predate wagent. Its reconciler can pull the release;

@@ -120,7 +120,7 @@ watchdog() {
 }
 
 echo running > "$JOB_DIR/state"
-echo "### START $(date -Iseconds)" | tee -a "$LOG"
+echo "### START $(date '+%Y-%m-%dT%H:%M:%S%z')" | tee -a "$LOG"
 watchdog &
 WATCHDOG=$!
 set -o pipefail
@@ -128,7 +128,7 @@ bash "$CMD" 2>&1 | tee -a "$LOG"
 ec=${PIPESTATUS[0]}
 kill "$WATCHDOG" 2>/dev/null; wait "$WATCHDOG" 2>/dev/null
 rm -f "$JOB_DIR/stalled"
-echo "### END $(date -Iseconds) (exit code: $ec)" | tee -a "$LOG"
+echo "### END $(date '+%Y-%m-%dT%H:%M:%S%z') (exit code: $ec)" | tee -a "$LOG"
 
 finish "$ec"
 

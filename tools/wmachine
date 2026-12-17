@@ -118,17 +118,27 @@ def cmd_check(host: str) -> int:
     probe = r"""
 set -u
 export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:/opt/homebrew/bin:$PATH"
-echo "os=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)"
+echo "os=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || (command -v sw_vers >/dev/null 2>&1 && printf '%s %s' "$(sw_vers -productName)" "$(sw_vers -productVersion)") || uname -s)"
 echo "git=$(command -v git >/dev/null && echo yes || echo NO)"
 echo "python3=$(command -v python3 >/dev/null && echo yes || echo NO)"
 repo=~/dev/weft-fabric
 [ -d "$repo/.git" ] || repo=~/dev/claude-skills
 echo "repo=$([ -d "$repo/.git" ] && git -C "$repo" rev-parse --short HEAD || echo ABSENT)"
 echo "machine_md=$([ -f ~/.config/agents/MACHINE.md ] && echo yes || echo NO)"
-t=$(systemctl --user is-active weft-fabric-sync.timer 2>/dev/null || true)
-if [ -z "$t" ] || [ "$t" = inactive ]; then
-  legacy=$(systemctl --user is-active agentsync.timer 2>/dev/null || true)
-  [ -z "$legacy" ] || t="legacy-$legacy"
+t=""
+if command -v systemctl >/dev/null 2>&1; then
+  t=$(systemctl --user is-active weft-fabric-sync.timer 2>/dev/null || true)
+  if [ -z "$t" ] || [ "$t" = inactive ]; then
+    legacy=$(systemctl --user is-active agentsync.timer 2>/dev/null || true)
+    [ -z "$legacy" ] || t="legacy-$legacy"
+  fi
+elif [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
+  if launchctl print "gui/$(id -u)/me.unattached.weft-fabric-sync" >/dev/null 2>&1 \
+     || launchctl list me.unattached.weft-fabric-sync >/dev/null 2>&1; then
+    t=active
+  elif [ -f "$HOME/Library/LaunchAgents/me.unattached.weft-fabric-sync.plist" ]; then
+    t=inactive
+  fi
 fi
 echo "timer=${t:-none}"
 echo "vault=$([ -f ~/.config/weft/vault-token ] && echo yes || echo NO)"
@@ -181,25 +191,30 @@ def cmd_enroll(host: str, name: str | None, vault: bool, secrets: bool, days: in
     step(1, "reachability and prerequisites")
     prerequisite_script = r'''
 set -u
+export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:$PATH"
 missing=""
 command -v git >/dev/null || missing="$missing git"
 command -v python3 >/dev/null || missing="$missing python3"
 if [ -z "$missing" ]; then echo READY; exit 0; fi
 
-prefix=""
-if [ "$(id -u)" -ne 0 ]; then
-  if sudo -n true >/dev/null 2>&1; then prefix="sudo -n"; else echo "ADMIN_REQUIRED:$missing"; exit 0; fi
-fi
-if command -v apt-get >/dev/null; then
-  $prefix apt-get update -qq && $prefix apt-get install -y git python3
-elif command -v dnf >/dev/null; then
-  $prefix dnf install -y git python3
-elif command -v pacman >/dev/null; then
-  $prefix pacman -Sy --noconfirm git python
-elif command -v zypper >/dev/null; then
-  $prefix zypper --non-interactive install git python3
+if command -v brew >/dev/null; then
+  brew install git python3
 else
-  echo "NO_PACKAGE_MANAGER:$missing"; exit 0
+  prefix=""
+  if [ "$(id -u)" -ne 0 ]; then
+    if sudo -n true >/dev/null 2>&1; then prefix="sudo -n"; else echo "ADMIN_REQUIRED:$missing"; exit 0; fi
+  fi
+  if command -v apt-get >/dev/null; then
+    $prefix apt-get update -qq && $prefix apt-get install -y git python3
+  elif command -v dnf >/dev/null; then
+    $prefix dnf install -y git python3
+  elif command -v pacman >/dev/null; then
+    $prefix pacman -Sy --noconfirm git python
+  elif command -v zypper >/dev/null; then
+    $prefix zypper --non-interactive install git python3
+  else
+    echo "NO_PACKAGE_MANAGER:$missing"; exit 0
+  fi
 fi
 command -v git >/dev/null && command -v python3 >/dev/null && echo READY || echo "INSTALL_FAILED:$missing"
 '''
@@ -315,11 +330,18 @@ git -C {REPO_DIR} rev-parse --short HEAD
 def _local_ips() -> set[str]:
     """Addresses that mean 'this host' — so a registry entry of host=local matches."""
     out = {"127.0.0.1", "localhost"}
-    r = subprocess.run(["ip", "-o", "addr"], capture_output=True, text=True)
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) > 3 and parts[2] in ("inet", "inet6"):
-            out.add(parts[3].split("/")[0])
+    if shutil.which("ip"):
+        r = subprocess.run(["ip", "-o", "addr"], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) > 3 and parts[2] in ("inet", "inet6"):
+                out.add(parts[3].split("/")[0])
+    elif shutil.which("ifconfig"):
+        r = subprocess.run(["ifconfig"], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] in ("inet", "inet6"):
+                out.add(parts[1].split("%")[0])
     return out
 
 
@@ -333,6 +355,8 @@ def tailscale_bin() -> str | None:
     """
     import json as _j
     for c in ("tailscale", "/usr/bin/tailscale", "/usr/sbin/tailscale",
+              "/opt/homebrew/bin/tailscale",
+              "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
               "/mnt/c/Program Files/Tailscale/tailscale.exe"):
         if not (shutil.which(c) or Path(c).is_file()):
             continue

@@ -72,7 +72,8 @@ install.sh                    one-command bootstrap for a brand-new machine
 ~/.config/agents/cursor-roots        opt-in: extra trees to install Cursor rules into
 ~/.config/agents/owner-host          which host `wtask` tunnels to (default: venge)
 ~/.local/bin/w*                      symlinks to tools/ in the repo
-~/.config/systemd/user/agentsync.*   the hourly timer
+~/.config/systemd/user/weft-fabric-sync.*   the hourly timer (Linux)
+~/Library/LaunchAgents/me.unattached.weft-fabric-sync.plist   the hourly LaunchAgent (macOS)
 ```
 
 **`MACHINE.md` is the other half of the pair.** The shared file is identical
@@ -421,7 +422,7 @@ names and modes on read-back. `--replace` is the explicit overwrite gate.
 
 Fabric ships `tools/wptc` (and symlink `tools/wptc-mcp`), a stdlib-only sandboxed Programmatic Tool Calling CLI and stdio MCP gateway, and wires it into Codex, Claude Code, Antigravity (the Gemini target), Cursor, Pi and Hermes via `scripts/ptc-mcp` on every sync.
 
-- Each script runs inside a `bwrap` sandbox (`--unshare-all`, `--clearenv`, empty `/home`, no network) communicating only over a Unix socket with the host-side broker (which supports both local stdio and Streamable HTTP MCP servers).
+- Each script runs inside a `bwrap` sandbox on Linux (`--unshare-all`, `--clearenv`, empty `/home`, no network) or a `sandbox-exec` (Seatbelt) fail-closed profile on macOS, communicating only over a Unix socket with the host-side broker (which supports both local stdio and Streamable HTTP MCP servers).
 - The broker is **fail-closed read-only**: tools annotated `readOnlyHint: true` (and `destructiveHint != true`) or listed in the verified read-only catalog are allowed; mutations are denied and stay direct tool calls.
 - `scripts/unattached-mcp` wires the public read-only `https://www.unattached.me/api/mcp.php` endpoint (`select`, `resolve`, `counts`, `related`) across all CLIs so agents can query it directly or batch queries through `wptc` (opt out via `~/.config/agents/unattached-mcp.disabled`).
 - Optional machine-local controls: `~/.config/agents/wptc-policy.json` (`allow`/`deny` globs), `~/.config/agents/wptc-servers.json` (extra stdio or HTTP MCP servers), or touch `~/.config/agents/ptc-mcp.disabled` to opt a box out of automatic MCP wiring.

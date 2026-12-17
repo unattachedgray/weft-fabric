@@ -17,6 +17,7 @@
 # Safe to re-run. It converges rather than installs.
 set -euo pipefail
 
+export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 REPO_URL="${REPO_URL:-https://github.com/unattachedgray/weft-fabric}"
 REPO_DIR="${REPO_DIR:-$HOME/dev/weft-fabric}"
 
@@ -75,16 +76,20 @@ if [ "$YES" -ne 1 ]; then
 fi
 
 if [ -n "$missing" ]; then
-  prefix=()
-  if [ "$(id -u)" -ne 0 ]; then
-    have sudo || die "administrator access is needed to install:$missing, but sudo is unavailable"
-    prefix=(sudo)
+  if have brew; then
+    brew install git python3
+  else
+    prefix=()
+    if [ "$(id -u)" -ne 0 ]; then
+      have sudo || die "administrator access is needed to install:$missing, but sudo is unavailable"
+      prefix=(sudo)
+    fi
+    if have apt-get; then "${prefix[@]}" apt-get update -qq; "${prefix[@]}" apt-get install -y git python3
+    elif have dnf; then "${prefix[@]}" dnf install -y git python3
+    elif have pacman; then "${prefix[@]}" pacman -Sy --noconfirm git python
+    elif have zypper; then "${prefix[@]}" zypper --non-interactive install git python3
+    else die "no supported package manager found for:$missing"; fi
   fi
-  if have apt-get; then "${prefix[@]}" apt-get update -qq; "${prefix[@]}" apt-get install -y git python3
-  elif have dnf; then "${prefix[@]}" dnf install -y git python3
-  elif have pacman; then "${prefix[@]}" pacman -Sy --noconfirm git python
-  elif have zypper; then "${prefix[@]}" zypper --non-interactive install git python3
-  else die "no supported package manager found for:$missing"; fi
 fi
 have git && have python3 || die "prerequisite installation did not produce git and python3"
 echo "  git $(git --version | cut -d' ' -f3), python $(python3 -c 'import sys;print(".".join(map(str,sys.version_info[:3])))')"

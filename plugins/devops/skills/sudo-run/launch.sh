@@ -77,8 +77,15 @@ if command -v x-terminal-emulator >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND
 fi
 if command -v xterm >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   launch_and_verify "xterm" xterm -title "sudo-runner" -e bash "$RUNNER" "$JOB_DIR" && exit 0
-# 2. Windows / WSL Fallbacks
 fi
+
+# 2. macOS Terminal.app
+if [ "$(uname -s)" = Darwin ] && command -v osascript >/dev/null 2>&1; then
+  MAC_CMD="bash $(printf '%q' "$RUNNER") $(printf '%q' "$JOB_DIR")"
+  launch_and_verify "Terminal.app" osascript -e 'on run argv' -e 'tell application "Terminal"' -e 'activate' -e 'do script (item 1 of argv)' -e 'end tell' -e 'end run' "$MAC_CMD" && exit 0
+fi
+
+# 3. Windows / WSL Fallbacks
 if command -v wt.exe >/dev/null 2>&1; then
   launch_and_verify "Windows Terminal" wt.exe new-tab --title "sudo-runner" wsl.exe -e bash "$RUNNER" "$JOB_DIR" && exit 0
 fi

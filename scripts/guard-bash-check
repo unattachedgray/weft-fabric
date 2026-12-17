@@ -45,14 +45,14 @@ POS = (
     r"(?:(?:env|exec|nohup|command|time)\s+|timeout\s+\S+\s+)*"
 )
 CAPTURE_TOOL = re.compile(
-    POS + r"(?:\S*/)?(gnome-screenshot|grim|spectacle|scrot|flameshot|maim|wayshot|xwd|wf-recorder)\b"
+    POS + r"(?:\S*/)?(gnome-screenshot|grim|spectacle|scrot|flameshot|maim|wayshot|xwd|wf-recorder|screencapture)\b"
 )
 CAPTURE_IMPORT = re.compile(
     POS + r"(?:\S*/)?import\s+(?:-window\b|(?:-\w+\s+\S+\s+)*\S+\.(?:png|jpe?g|bmp|webp|gif|tiff?|xwd)\b)"
 )
 CAPTURE_API = re.compile(
     r"org\.freedesktop\.portal\.Screen(?:shot|Cast)|org\.kde\.KWin\.ScreenShot2"
-    r"|org\.gnome\.Shell\.Screen(?:shot|cast)|\bx11grab\b|\bkmsgrab\b"
+    r"|org\.gnome\.Shell\.Screen(?:shot|cast)|\bx11grab\b|\bkmsgrab\b|\bavfoundation\b"
 )
 API_CALLER = re.compile(r"\b(?:gdbus|busctl|qdbus\S*|dbus-send|python\S*|ffmpeg)\b")
 SUDO = re.compile(POS + r"sudo\s")

@@ -59,7 +59,7 @@ WAKE_STATE_DIR = HOME / ".local" / "state" / "weft-wake"
 WAKE_MIN_INTERVAL_S = 5.0
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-PATH_PREFIX = 'export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:$PATH"; '
+PATH_PREFIX = 'export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/snap/bin:/Applications/Tailscale.app/Contents/MacOS:$PATH"; '
 BEGIN = "# >>> weft-mesh (managed by `wagent mesh`; edit the fleet registry, not this block)"
 END = "# <<< weft-mesh"
 INCLUDE = "Include ~/.ssh/weft-mesh.conf"
@@ -160,6 +160,11 @@ def tailscale_peers() -> dict[str, dict]:
     """Tailnet IP -> peer status, for telling 'offline' apart from 'broken'."""
     exe = shutil.which("tailscale")
     if not exe:
+        for cand in ("/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+            if Path(cand).is_file():
+                exe = cand
+                break
+    if not exe:
         return {}
     try:
         r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=10)
@@ -221,7 +226,8 @@ if [ ! -f "$k.pub" ]; then
   [ -f "$k" ] && { echo '{"error":"private key without .pub"}'; exit 0; }
   ssh-keygen -q -t ed25519 -N "" -C "weft-mesh@$(hostname)" -f "$k" && created=1
 fi
-ip=$(tailscale ip -4 2>/dev/null | head -1)
+ts=$(command -v tailscale 2>/dev/null || ([ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ] && echo /Applications/Tailscale.app/Contents/MacOS/Tailscale) || true)
+ip=$([ -n "$ts" ] && "$ts" ip -4 2>/dev/null | head -1 || true)
 hk=$(cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $1" "$2}')
 python3 - "$ip" "$hk" "$created" <<'PY'
 import getpass, json, os, re, shutil, socket, subprocess, sys
@@ -762,6 +768,19 @@ TERMINALS = [("konsole", ["konsole", "-e"]), ("ptyxis", ["ptyxis", "--"]),
 
 
 def open_window(title: str, shell: str) -> bool:
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        body = f"printf '\\033]0;{title}\\007'; {shell}; echo; read -rp 'done — press Enter to close' _"
+        script = (
+            "on run argv\n"
+            "  tell application \"Terminal\"\n"
+            "    activate\n"
+            "    do script (item 1 of argv)\n"
+            "  end tell\n"
+            "end run\n"
+        )
+        subprocess.Popen(["osascript", "-e", script, body], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
     if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
         return False
     for exe, prefix in TERMINALS:

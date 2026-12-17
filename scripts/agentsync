@@ -11,7 +11,7 @@ new-machine installer, the hourly timer, and the manual repair tool.
   agentsync --dry-run    report drift, change nothing
   agentsync --no-pull    reconcile from the working tree as-is
   agentsync --quiet      only report changes and problems (timer mode)
-  agentsync --install-timer   add/refresh the hourly systemd --user timer
+  agentsync --install-timer   add/refresh the hourly timer (systemd --user or macOS launchd)
 
 Exit codes: 0 converged (with or without changes), 1 a step failed.
 """
@@ -723,7 +723,80 @@ WantedBy=timers.target
 """
 
 
+LAUNCHD_LABEL = "me.unattached.weft-fabric-sync"
+
+LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{wagent}</string>
+        <string>sync</string>
+        <string>--local</string>
+        <string>--quiet</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path}</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"""
+
+
+def render_launchd_plist(wagent: Path, log: Path, home: Path | None = None) -> str:
+    from xml.sax.saxutils import escape as xml_escape
+    h = home or Path.home()
+    env_path = f"{h}/.local/bin:{h}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    return LAUNCHD_PLIST.format(
+        label=xml_escape(LAUNCHD_LABEL),
+        wagent=xml_escape(str(wagent)),
+        path=xml_escape(env_path),
+        log=xml_escape(str(log)),
+    )
+
+
+def install_launchd_timer() -> int:
+    if not shutil.which("launchctl"):
+        print("no launchctl here — schedule agentsync with the platform's own scheduler", file=sys.stderr)
+        return 1
+    agents_dir = Path.home() / "Library" / "LaunchAgents"
+    logs_dir = Path.home() / "Library" / "Logs"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    plist = agents_dir / f"{LAUNCHD_LABEL}.plist"
+    wagent = REPO / "tools" / "wagent"
+    log = logs_dir / "weft-fabric-sync.log"
+    plist.write_text(render_launchd_plist(wagent, log), encoding="utf-8")
+    domain = f"gui/{os.getuid()}"
+    run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"])
+    r = run(["launchctl", "bootstrap", domain, str(plist)])
+    if r.returncode != 0:
+        # Headless SSH sessions may not have an active Aqua GUI domain; fall back to load -w.
+        run(["launchctl", "unload", str(plist)])
+        r = run(["launchctl", "load", "-w", str(plist)])
+        if r.returncode != 0:
+            print("failed to load launchd agent:", (r.stderr or r.stdout).strip(), file=sys.stderr)
+            return 1
+    print(f"{LAUNCHD_LABEL} LaunchAgent loaded (hourly, runs at login)")
+    return 0
+
+
 def install_timer() -> int:
+    if sys.platform == "darwin":
+        return install_launchd_timer()
     if not shutil.which("systemctl"):
         print("no systemctl here — schedule agentsync with the platform's own scheduler", file=sys.stderr)
         return 1

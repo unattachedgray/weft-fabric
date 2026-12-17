@@ -931,6 +931,109 @@ def _build_bwrap_cmd(lib_dir: Path, sock_dir: Path) -> list[str]:
     return cmd
 
 
+def _sbpl_quote(path: Path) -> str:
+    text = str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def _render_seatbelt_profile(
+    lib_dir: Path,
+    sock_dir: Path,
+    work_dir: Path,
+    py_exe: str | None = None,
+) -> str:
+    """Build a fail-closed macOS Seatbelt profile: no network, no $HOME reads."""
+    exe = py_exe or sys.executable
+    extra_reads: list[Path] = []
+    for candidate in (Path(exe).resolve().parent.parent, Path(sys.base_prefix).resolve()):
+        if not any(
+            str(candidate).startswith(prefix)
+            for prefix in ("/usr", "/System", "/Library", "/opt/homebrew")
+        ):
+            if candidate not in extra_reads:
+                extra_reads.append(candidate)
+
+    read_subpaths = [
+        '    (subpath "/usr")',
+        '    (subpath "/bin")',
+        '    (subpath "/sbin")',
+        '    (subpath "/System")',
+        '    (subpath "/Library")',
+        '    (subpath "/opt/homebrew")',
+        '    (subpath "/private/etc")',
+        '    (subpath "/etc")',
+        '    (subpath "/dev")',
+        f"    (subpath {_sbpl_quote(lib_dir)})",
+        f"    (subpath {_sbpl_quote(sock_dir)})",
+        f"    (subpath {_sbpl_quote(work_dir)})",
+    ]
+    for extra in extra_reads:
+        read_subpaths.append(f"    (subpath {_sbpl_quote(extra)})")
+
+    return "\n".join([
+        "(version 1)",
+        "(deny default)",
+        "(allow process-exec)",
+        "(allow process-fork)",
+        "(allow signal (target self))",
+        "(allow sysctl-read)",
+        "(allow mach-lookup)",
+        "(allow file-read-metadata)",
+        "(allow file-read*",
+        *read_subpaths,
+        ")",
+        "(allow file-write*",
+        '    (literal "/dev/null")',
+        f"    (subpath {_sbpl_quote(work_dir)})",
+        f"    (subpath {_sbpl_quote(sock_dir)})",
+        ")",
+        "(allow network-outbound",
+        f"    (remote unix-socket (subpath {_sbpl_quote(sock_dir)}))",
+        f"    (local unix-socket (subpath {_sbpl_quote(sock_dir)}))",
+        ")",
+        "",
+    ])
+
+
+def _build_seatbelt_cmd(
+    lib_dir: Path,
+    sock_dir: Path,
+    work_dir: Path,
+    profile_path: Path,
+) -> tuple[list[str], dict[str, str]]:
+    sandbox_exec = shutil.which("sandbox-exec")
+    if not sandbox_exec and Path("/usr/bin/sandbox-exec").is_file():
+        sandbox_exec = "/usr/bin/sandbox-exec"
+    if not sandbox_exec:
+        raise RuntimeError(
+            "sandbox-exec is required for sandboxed PTC execution on macOS. "
+            "Run with --unsafe-no-sandbox locally if unavailable."
+        )
+    py_exe = sys.executable or "/usr/bin/python3"
+    profile_path.write_text(
+        _render_seatbelt_profile(lib_dir, sock_dir, work_dir, py_exe),
+        encoding="utf-8",
+    )
+    lib_resolved = lib_dir.resolve()
+    sock_resolved = sock_dir.resolve()
+    work_resolved = work_dir.resolve()
+    cmd = [
+        sandbox_exec,
+        "-f",
+        str(profile_path.resolve()),
+        py_exe,
+        str(lib_resolved / "runner.py"),
+    ]
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(work_resolved),
+        "TMPDIR": str(work_resolved),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PTC_SOCK": str(sock_resolved / "broker.sock"),
+    }
+    return cmd, env
+
+
 def _record_metric(entry: dict) -> None:
     """Append content-blind scalar telemetry (never code, args, or outputs)."""
     path = _metrics_path()
@@ -974,6 +1077,7 @@ def run_ptc_script(
         broker_thread = _serve_broker_socket(sock_path, broker, stop_event)
 
         sandbox_mode = "bwrap"
+        run_cwd: str | None = None
         try:
             if unsafe_no_sandbox:
                 sandbox_mode = "none"
@@ -981,10 +1085,18 @@ def run_ptc_script(
                 (lib_dir / "runner.py").write_text(runner, encoding="utf-8")
                 cmd = [sys.executable, str(lib_dir / "runner.py")]
                 env = {
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PTC_SOCK": str(sock_path),
                 }
+            elif sys.platform == "darwin":
+                sandbox_mode = "seatbelt"
+                work_dir = tmp_path / "work"
+                work_dir.mkdir(mode=0o700)
+                runner = SANDBOX_RUNNER_SCRIPT.replace("/run/ptc-lib", str(lib_dir.resolve()))
+                (lib_dir / "runner.py").write_text(runner, encoding="utf-8")
+                cmd, env = _build_seatbelt_cmd(lib_dir, sock_dir, work_dir, tmp_path / "ptc.sb")
+                run_cwd = str(work_dir.resolve())
             else:
                 (lib_dir / "runner.py").write_text(SANDBOX_RUNNER_SCRIPT, encoding="utf-8")
                 cmd = _build_bwrap_cmd(lib_dir, sock_dir)
@@ -996,6 +1108,7 @@ def run_ptc_script(
                 text=True,
                 timeout=timeout,
                 env=env,
+                cwd=run_cwd,
                 stdin=subprocess.DEVNULL,
             )
             stdout = proc.stdout or ""

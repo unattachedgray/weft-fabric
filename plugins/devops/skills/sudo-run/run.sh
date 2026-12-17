@@ -18,8 +18,8 @@ if [ $# -lt 1 ] || [ $# -gt 2 ]; then
   exit 2
 fi
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPT="$(realpath "$1")"
-[ -f "$SCRIPT" ] || { echo "script not found: $1" >&2; exit 2; }
+[ -f "$1" ] || { echo "script not found: $1" >&2; exit 2; }
+SCRIPT="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 if ! bash -n "$SCRIPT"; then
   echo "syntax check failed: $SCRIPT (no terminal was opened)" >&2
   exit 2
