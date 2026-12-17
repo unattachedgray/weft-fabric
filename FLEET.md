@@ -366,7 +366,7 @@ Machines that run AMM reuse the mesh's pinned host keys
 (`~/.ssh/weft-mesh_known_hosts`) for AMM's forward-only loopback peer tunnels
 (`amm-peer` / `amm-peer-tunnel@.service` on Linux, `me.unattached.amm-peer.<host>`
 LaunchAgents on macOS) while keeping separate restricted keys
-(`command="/bin/false"`, `permitopen="127.0.0.1:8765"`, `permitlisten="none"`)
+(`command="/bin/false"`, `permitopen="127.0.0.1:8765"`, `permitlisten="127.0.0.1:1"`)
 that never carry login authority.
 
 GPU-less client machines (such as `macbook`) connect into the AMM network via

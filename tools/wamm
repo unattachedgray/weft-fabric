@@ -938,7 +938,7 @@ def provision_peer(
     if len(parts) < 2 or len(parts[1]) < 32:
         raise RuntimeError(f"Invalid public key at {key}.pub")
     pubkey_blob = parts[1]
-    opts = f'restrict,port-forwarding,permitopen="127.0.0.1:{remote_port}",permitlisten="none",command="/bin/false"'
+    opts = f'restrict,port-forwarding,permitopen="127.0.0.1:{remote_port}",permitlisten="127.0.0.1:1",command="/bin/false"'
     auth_line = f"{opts} {pub_line}"
 
     if wake_first and wakeable:
