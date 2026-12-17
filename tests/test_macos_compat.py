@@ -101,6 +101,8 @@ class WptcSeatbeltTests(unittest.TestCase):
             sb = wptc._render_seatbelt_profile(lib_dir, sock_dir, work_dir, "/usr/bin/python3")
             self.assertIn("(version 1)", sb)
             self.assertIn("(deny default)", sb)
+            self.assertIn('(import "system.sb")', sb)
+            self.assertIn("(allow file-map-executable", sb)
             self.assertIn(f'(subpath "{lib_dir.resolve()}")', sb)
             self.assertIn(f'(remote unix-socket (subpath "{sock_dir.resolve()}"))', sb)
             # Must not grant broad network or user home access.

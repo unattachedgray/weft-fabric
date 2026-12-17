@@ -967,18 +967,27 @@ def _render_seatbelt_profile(
         f"    (subpath {_sbpl_quote(sock_dir)})",
         f"    (subpath {_sbpl_quote(work_dir)})",
     ]
+    map_exec_subpaths = [
+        '    (subpath "/usr")',
+        '    (subpath "/System")',
+        '    (subpath "/Library")',
+        '    (subpath "/opt/homebrew")',
+    ]
     for extra in extra_reads:
         read_subpaths.append(f"    (subpath {_sbpl_quote(extra)})")
+        map_exec_subpaths.append(f"    (subpath {_sbpl_quote(extra)})")
 
     return "\n".join([
         "(version 1)",
         "(deny default)",
+        '(import "system.sb")',
         "(allow process-exec)",
         "(allow process-fork)",
         "(allow signal (target self))",
-        "(allow sysctl-read)",
-        "(allow mach-lookup)",
         "(allow file-read-metadata)",
+        "(allow file-map-executable",
+        *map_exec_subpaths,
+        ")",
         "(allow file-read*",
         *read_subpaths,
         ")",
