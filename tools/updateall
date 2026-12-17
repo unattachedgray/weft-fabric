@@ -2,19 +2,21 @@
 # updateall — refresh every package manager present on this machine.
 #
 # One tool for every box in the fabric: each backend runs only when its command
-# exists, so an Ubuntu workstation takes the apt/snap/pipx/brew path, a Fedora
-# WSL box takes dnf/npm, and an Arch/CachyOS box takes pacman/paru/yay from this
-# same file. agentsync links it into ~/.local/bin. For 'sudo updateall' to
-# resolve as well, sudo's secure_path needs a one-time symlink on each machine:
+# exists, so an Ubuntu workstation takes the apt/snap/pipx/uv/brew path, a Fedora
+# WSL box takes dnf/npm, an Arch/CachyOS box takes pacman/paru/yay, and a macOS
+# machine starts with brew (formulae + casks + autoremove) followed by mas/npm/
+# pipx/uv and a softwareupdate check. agentsync links it into ~/.local/bin. For
+# 'sudo updateall' to resolve as well, sudo's secure_path needs a one-time
+# symlink on each machine:
 #     sudo ln -s ~/.local/bin/updateall /usr/local/bin/updateall
 #
 # Everything that is an ordinary update runs unattended: package upgrades,
-# removal of orphaned dependencies, global npm bumps of any size. Only two
-# things are ever asked about, because they are the two the next run cannot
-# simply undo: a firmware flash and a distro release upgrade. Both are checked
-# last, so the question comes once, at the end, as a plain [y/N]. 'y' or 'yes'
-# in any case approves; anything else, or no answer within the timeout, leaves
-# it undone. Without a terminal (cron) nothing is asked and both stay undone.
+# removal of orphaned dependencies, global npm bumps of any size. Only things
+# the next run cannot simply undo are asked about: a firmware flash, a distro
+# release upgrade, or a macOS softwareupdate. All are checked last, so the
+# question comes once, at the end, as a plain [y/N]. 'y' or 'yes' in any case
+# approves; anything else, or no answer within the timeout, leaves it undone.
+# Without a terminal (cron) nothing is asked and they stay undone.
 #
 #   updateall            update everything; ask about firmware / release upgrade
 #   updateall -i         interactive: let apt/dnf/pacman/flatpak confirm each transaction
@@ -27,8 +29,18 @@
 #   UPDATEALL_ASK_TIMEOUT   seconds to wait for an answer (default 120)
 set -u
 
+for _p in "$HOME/.local/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do
+    case ":$PATH:" in *":$_p:"*) ;; *) [ -d "$_p" ] && PATH="$_p:$PATH" ;; esac
+done
+export PATH
+
 DRY=0; ASK=0; QUIET=0; BATCH=0; PRE_FW=0; PRE_REL=0
-usage() { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -u
+
+for _p in "$HOME/.local/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do
+    case ":$PATH:" in *":$_p:"*) ;; *) [ -d "$_p" ] && PATH="$_p:$PATH" ;; esac
+done
+export PATH/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 while getopts "inqbfryh" o; do
     case "$o" in
         i) ASK=1 ;;
@@ -50,12 +62,16 @@ have() { command -v "$1" >/dev/null 2>&1; }
 head_() { printf '\n%s== %s ==%s\n' "$BOLD" "$1" "$RST"; }
 note()  { [ "$QUIET" = 1 ] || printf '%s%s%s\n' "$DIM" "$1" "$RST"; }
 run()   { if [ "$DRY" = 1 ]; then printf '%s[dry] %s%s\n' "$YLW" "$*" "$RST"; else "$@"; fi; }
+linecount() { wc -l | tr -d '[:space:]'; }
 
 declare -a UPDATED=() SKIPPED=() FAILED=() PENDING=()
 
 # Confirmation flags: -i hands each transaction back to you, otherwise every
 # backend runs unattended.
 Y=(); [ "$ASK" = 1 ] || Y=(-y)
+
+DARWIN=0
+[ "$(uname -s)" = Darwin ] && DARWIN=1
 
 # WSL has no offline-update boot target and no firmware to flash, so a couple
 # of steps below take a different route. /proc/version is the reliable probe:
@@ -72,16 +88,24 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------- sudo ----------
-# One prompt for the whole run, and only when sudo really wants a password:
-# 'sudo -v' is not a usable probe, since it prompts even under NOPASSWD when
-# some other sudoers entry for the user requires one. The timestamp is then
-# refreshed in the background so a long apt/dnf phase cannot expire it.
+# One prompt for the whole run, and only when a root-requiring backend is
+# actually present AND sudo really wants a password: on macOS, brew/mas/npm/
+# pipx/uv all run unprivileged, so non-interactive runs (like `wagent update`)
+# must not abort before doing them.
+NEEDS_SUDO=0
+if have apt-get || have dnf || have pacman || have snap || { have fwupdmgr && [ "$WSL" = 0 ]; }; then
+    NEEDS_SUDO=1
+elif have npm; then
+    _npm_prefix=$(npm prefix -g 2>/dev/null || true)
+    [ -w "${_npm_prefix:-/usr/local}/lib/node_modules" ] || NEEDS_SUDO=1
+fi
+
 SUDO=
 if [ "$(id -u)" -ne 0 ]; then
     SUDO=sudo
     if [ "$DRY" = 1 ]; then
         SUDO="sudo -n"   # never prompt in a dry run; root-only steps degrade to notes
-    else
+    elif [ "$NEEDS_SUDO" = 1 ]; then
         if ! sudo -n true 2>/dev/null; then
             if [ ! -t 0 ]; then
                 echo "${RED}sudo needs a password and there is no terminal to type it into${RST}" >&2
@@ -116,7 +140,7 @@ ask() {
         printf '\n%sno answer within %ss%s\n' "$DIM" "$limit" "$RST" >/dev/tty
         return 1
     fi
-    case "${ans,,}" in y|yes) return 0 ;; *) return 1 ;; esac
+    case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in y|yes) return 0 ;; *) return 1 ;; esac
 }
 
 # big <tag> <label> <pre-approved 0|1> <command...>
@@ -134,6 +158,61 @@ big() {
     fi
     if "$@"; then UPDATED+=("$tag"); else FAILED+=("$tag"); fi
 }
+
+run_brew() {
+    head_ brew
+    brew update >/dev/null 2>&1 || true
+    local pending_f pending_c n_f n_c total
+    pending_f=$(brew outdated --formula --verbose 2>/dev/null || true)
+    pending_c=
+    if [ "$DARWIN" = 1 ]; then
+        pending_c=$(brew outdated --cask --greedy --verbose 2>/dev/null || true)
+    fi
+    n_f=0; [ -n "$pending_f" ] && n_f=$(printf '%s\n' "$pending_f" | linecount)
+    n_c=0; [ -n "$pending_c" ] && n_c=$(printf '%s\n' "$pending_c" | linecount)
+    total=$((n_f + n_c))
+    if [ "$total" -gt 0 ]; then
+        [ -n "$pending_f" ] && printf '%s\n' "$pending_f" | sed 's/^/  /'
+        [ -n "$pending_c" ] && printf '%s\n' "$pending_c" | sed 's/^/  [cask] /'
+        local ok=1
+        if [ "$n_f" -gt 0 ]; then
+            run brew upgrade --formula || ok=0
+        fi
+        if [ "$n_c" -gt 0 ]; then
+            run brew upgrade --cask --greedy || ok=0
+        fi
+        if [ "$ok" = 1 ]; then
+            UPDATED+=("brew ($total)")
+        else
+            FAILED+=(brew)
+        fi
+        if [ "$DRY" = 0 ]; then
+            brew autoremove >/dev/null 2>&1 || true
+            brew cleanup --prune=7 >/dev/null 2>&1 || true
+        fi
+    else
+        note "brew: nothing to do"
+    fi
+}
+
+# On macOS, Homebrew is the primary package manager (providing node/npm/python/uv),
+# so run it first before language-level package managers.
+if [ "$DARWIN" = 1 ] && have brew; then
+    run_brew
+fi
+
+# ---------- Mac App Store (mas) ----------
+if [ "$DARWIN" = 1 ] && have mas; then
+    head_ mas
+    pending=$(mas outdated 2>/dev/null || true)
+    if [ -n "$pending" ]; then
+        n=$(printf '%s\n' "$pending" | linecount)
+        printf '%s\n' "$pending" | sed 's/^/  /'
+        run mas upgrade && UPDATED+=("mas ($n)") || FAILED+=(mas)
+    else
+        note "mas: nothing to do"
+    fi
+fi
 
 # ---------- apt ----------
 if have apt-get; then
@@ -375,17 +454,32 @@ if have pipx; then
     fi
 fi
 
-# ---------- Homebrew (Linuxbrew) ----------
-if have brew; then
-    head_ brew
-    brew update >/dev/null 2>&1
-    pending=$(brew outdated 2>/dev/null)
-    if [ -n "$pending" ]; then
-        printf '%s\n' "$pending" | sed 's/^/  /'
-        run brew upgrade && UPDATED+=("brew ($(printf '%s\n' "$pending" | wc -l))") || FAILED+=(brew)
+# ---------- uv tools ----------
+if have uv; then
+    head_ uv
+    tools=$(uv tool list 2>/dev/null | grep -v '^[[:space:]]*-' | grep -v '^No tools installed' | grep . || true)
+    if [ -z "$tools" ]; then
+        note "uv: no tools installed"
+    elif [ "$DRY" = 1 ]; then
+        printf '%s\n' "$tools" | sed 's/^/  /'
+        note "uv: would run 'uv tool upgrade --all'"
     else
-        note "brew: nothing to do"
+        out=$(uv tool upgrade --all 2>&1); rc=$?
+        if [ $rc -ne 0 ]; then
+            echo "$out"
+            FAILED+=(uv)
+        elif printf '%s\n' "$out" | grep -qiE 'Updated|Upgraded'; then
+            printf '%s\n' "$out" | grep -iE 'Updated|Upgraded' | sed 's/^/  /'
+            UPDATED+=(uv)
+        else
+            note "uv: nothing to do"
+        fi
     fi
+fi
+
+# ---------- Homebrew (Linuxbrew; macOS runs brew first above) ----------
+if [ "$DARWIN" = 0 ] && have brew; then
+    run_brew
 fi
 
 # ---------- firmware (fwupd) ----------
@@ -512,6 +606,20 @@ if have rpm && grep -q '^ID=fedora' /etc/os-release 2>/dev/null; then
         fi
     elif [ -n "$cur" ]; then
         note "release: Fedora $cur is current"
+    fi
+fi
+
+# ---------- macOS system updates (softwareupdate) ----------
+if [ "$DARWIN" = 1 ] && have softwareupdate; then
+    head_ "macOS softwareupdate"
+    su_out=$(softwareupdate -l 2>&1 || true)
+    if printf '%s\n' "$su_out" | grep -q '^\* Label:'; then
+        printf '%s\n' "$su_out" | grep -E '^\* Label:|Title:' | sed 's/^/  /'
+        big "macOS softwareupdate" "install the macOS update(s) above (softwareupdate -i -a; may restart)" "$PRE_REL" $SUDO softwareupdate -i -a
+    elif printf '%s\n' "$su_out" | grep -qi 'No new software available'; then
+        note "macOS: up to date ($(sw_vers -productName) $(sw_vers -productVersion))"
+    else
+        note "macOS: could not query softwareupdate"
     fi
 fi
 

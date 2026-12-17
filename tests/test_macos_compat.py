@@ -168,5 +168,20 @@ class FleetMacOSProbeTests(unittest.TestCase):
         self.assertIn("/Applications/Tailscale.app/Contents/MacOS", wremote.PATH_PREFIX)
 
 
+class UpdateallMacOSTests(unittest.TestCase):
+    def test_updateall_syntax_and_bash32_safe_ask(self):
+        script = REPO / "tools" / "updateall"
+        text = script.read_text(encoding="utf-8")
+        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Bash 3.2 on macOS fails on ${var,,}; ask() must stay portable.
+        self.assertNotIn("${ans,,}", text)
+        self.assertIn("brew outdated --cask --greedy", text)
+        self.assertIn("softwareupdate -l", text)
+        self.assertIn("uv tool upgrade --all", text)
+        # On Darwin, brew runs before npm/pipx/uv.
+        self.assertLess(text.index('if [ "$DARWIN" = 1 ] && have brew; then'), text.index("# ---------- npm globals"))
+
+
 if __name__ == "__main__":
     unittest.main()

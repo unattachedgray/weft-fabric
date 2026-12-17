@@ -107,8 +107,8 @@ tools/            symlinked into ~/.local/bin by agentsync
                   stdio and Streamable HTTP MCP servers; wired by scripts/ptc-mcp alongside
                   scripts/unattached-mcp)
   updateall       update every package manager present (apt/dnf/pacman/paru/yay/
-                  snap/flatpak/npm/pipx/brew/fwupd); only firmware and release
-                  upgrades ask
+                  snap/flatpak/npm/pipx/uv/brew/mas/fwupd/macOS softwareupdate);
+                  only firmware, release, and macOS system updates ask
 ```
 
 The older `agentsync`, `wfleet`, and `wmachine` names are compatibility aliases,
