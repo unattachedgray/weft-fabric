@@ -58,8 +58,8 @@ KNOWN_READONLY_TOOLS: dict[str, set[str]] = {
         "amm_studio_saved_settings", "amm_jobs", "amm_gpu_history",
         "amm_gen_status", "amm_view_output", "amm_comfyui_nodes",
         "amm_comfyui_models", "amm_bench_models", "amm_bench_console",
-        "amm_fleet_status", "amm_gpu_occupancy", "amm_capabilities",
-        "amm_api_read", "amm_idleq_list", "amm_idleq_log",
+        "amm_fleet_status", "amm_fleet_models_matrix", "amm_gpu_occupancy",
+        "amm_capabilities", "amm_api_read", "amm_idleq_list", "amm_idleq_log",
     },
     "rk2": {"loop_status", "loop_list", "loop_logs", "loop_history", "loop_check"},
     "machine": {
@@ -268,6 +268,21 @@ def discover_servers(
             norm = _normalize_server_entry(name, entry)
             if norm:
                 found[name] = norm
+    # Auto-discover wamm-mcp on AMM client machines (e.g. macOS MacBook) even if
+    # the active CLI doesn't expose AMM tools directly — keeps AMM fleet queries
+    # batchable out-of-context through PTC without bloating direct tool schemas.
+    if not config_file and not os.environ.get("WPTC_SERVERS") and "amm" not in found:
+        xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+        amm_client_cfg = Path(os.environ.get("AMM_CLIENT_CONFIG", xdg_cfg / "amm/client.json"))
+        wamm_mcp_bin = shutil.which("wamm-mcp") or str(home / ".local/bin/wamm-mcp")
+        if amm_client_cfg.is_file() and Path(wamm_mcp_bin).is_file():
+            found["amm"] = {
+                "name": "amm",
+                "transport": "stdio",
+                "command": str(Path(wamm_mcp_bin).expanduser()),
+                "args": [],
+                "env": {},
+            }
     return found
 
 

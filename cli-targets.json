@@ -48,6 +48,11 @@
           "apply": "scripts/unattached-mcp claude"
         },
         {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check claude",
+          "apply": "scripts/amm-mcp claude"
+        },
+        {
           "name": "home AGENTS.md exclusion",
           "check": "scripts/claude-exclude-home-agents --check",
           "apply": "scripts/claude-exclude-home-agents"
@@ -85,6 +90,11 @@
           "name": "Unattached MCP",
           "check": "scripts/unattached-mcp --check codex",
           "apply": "scripts/unattached-mcp codex"
+        },
+        {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check codex",
+          "apply": "scripts/amm-mcp codex"
         }
       ]
     },
@@ -115,6 +125,11 @@
           "name": "Unattached MCP",
           "check": "scripts/unattached-mcp --check gemini",
           "apply": "scripts/unattached-mcp gemini"
+        },
+        {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check gemini",
+          "apply": "scripts/amm-mcp gemini"
         }
       ]
     },
@@ -145,6 +160,11 @@
           "name": "Unattached MCP",
           "check": "scripts/unattached-mcp --check cursor",
           "apply": "scripts/unattached-mcp cursor"
+        },
+        {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check cursor",
+          "apply": "scripts/amm-mcp cursor"
         },
         {
           "name": "project rules",
@@ -191,6 +211,11 @@
           "name": "Unattached MCP",
           "check": "scripts/unattached-mcp --check pi",
           "apply": "scripts/unattached-mcp pi"
+        },
+        {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check pi",
+          "apply": "scripts/amm-mcp pi"
         }
       ]
     },
@@ -220,6 +245,11 @@
           "name": "Unattached MCP",
           "check": "scripts/unattached-mcp --check hermes",
           "apply": "scripts/unattached-mcp hermes"
+        },
+        {
+          "name": "AMM MCP",
+          "check": "scripts/amm-mcp --check hermes",
+          "apply": "scripts/amm-mcp hermes"
         }
       ]
     }

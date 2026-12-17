@@ -1,0 +1,2782 @@
+#!/usr/bin/env python3
+"""wamm / wamm-mcp — portable AMM Network client, tunnel manager, and stdio MCP server.
+
+Designed for macOS (launchd) and Linux (systemd) clients in Weft Fabric so a
+GPU-less machine like a MacBook Air can seamlessly drive the owner's AMM hub
+(venge RTX 4090) and direct GPU peers (sd RTX 3090, alienware RTX 3080 WoWLAN)
+over forward-only loopback SSH tunnels — zero open network ports, zero pip
+dependencies (Python 3 stdlib only).
+
+Invoked as `wamm-mcp` (symlink) or `wamm mcp`, runs as a stdio JSON-RPC 2.0
+MCP server with ToolAnnotations so Claude Code, Codex, Gemini/AGY, and wptc
+can inspect and drive the AMM GPU fleet natively.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import wave
+from typing import Any
+
+VERSION = "0.1.0"
+IS_MACOS = platform.system() == "Darwin"
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "amm"
+PEERS_DIR = Path(os.environ.get("AMM_PEERS_DIR", CONFIG_DIR / "peers"))
+CLIENT_CONFIG_PATH = Path(os.environ.get("AMM_CLIENT_CONFIG", CONFIG_DIR / "client.json"))
+MESH_JSON_PATH = Path(os.environ.get("WEFT_MESH_JSON", HOME / ".config/agents/mesh.json"))
+USAGE_LOG_PATH = Path(os.environ.get("AMM_MCP_USAGE_LOG", HOME / ".local/state/amm/mcp-usage.jsonl"))
+
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+DEFAULT_HUB_PORT = 8765
+DEFAULT_PEER_PORTS = {
+    "venge": 8765,
+    "sd": 18765,
+    "alienware": 18766,
+}
+
+# Exact parity with amm/daemon/mcp_capabilities.py privacy & owner-consent boundaries.
+MCP_EXCLUSIONS = {
+    "/api/vram/answer": "Owner-only native contention consent; agents cannot answer for the owner.",
+    "/api/app/hello": "Native desktop process identity registration; not an agent action.",
+    "/api/app/focus": "Native desktop window focus tracking; not an agent action.",
+    "/api/events": "Unbounded SSE stream; poll /api/status, /api/ops/{op_id} and /api/bench/console instead.",
+    "/api/chat": "Recursive agent chat stream; MCP clients already provide their own agent conversation.",
+    "/api/chat/stop": "Native Assistant cancellation; not cross-agent conversation control.",
+    "/api/chat/session/{session_id}": "Native Assistant session state; not cross-agent conversation access.",
+    "/api/idleq/{name}/start": "Owner-only forced idleq execution (bypasses desktop idle gate).",
+}
+MCP_ACTION_GETS = {"/api/studio/download", "/api/studio/civitai"}
+MCP_READ_ONLY_PATHS = frozenset({
+    "/api/audio/speech/stage",
+    "/api/audio/status",
+    "/api/bench/console",
+    "/api/bench/decisions",
+    "/api/bench/gate",
+    "/api/bench/models",
+    "/api/bench/progress",
+    "/api/chat/model",
+    "/api/chat/settings",
+    "/api/cloud/health",
+    "/api/cloud/status",
+    "/api/cloud/v1/models",
+    "/api/comfyui/history/{prompt_id}",
+    "/api/desktop/models/delete-plan",
+    "/api/desktop/status",
+    "/api/doctor",
+    "/api/fleet/models/matrix",
+    "/api/fleet/status",
+    "/api/governor",
+    "/api/gpu/forecast",
+    "/api/gpu/game-mode",
+    "/api/gpu/history",
+    "/api/gpu/lease/{lease_id}",
+    "/api/gpu/leases",
+    "/api/gpu/occupancy",
+    "/api/host/resources",
+    "/api/hub/downloads",
+    "/api/hub/pending",
+    "/api/idleq",
+    "/api/idleq/{name}/log",
+    "/api/inference/lease/{lease_id}",
+    "/api/jobs",
+    "/api/kvmem",
+    "/api/laya",
+    "/api/lmstudio/mode",
+    "/api/models",
+    "/api/models/config",
+    "/api/models/state",
+    "/api/models/telemetry",
+    "/api/movie/formats",
+    "/api/movie/list",
+    "/api/movie/{slug}",
+    "/api/movie/{slug}/assets/scene/{scene_id}",
+    "/api/movie/{slug}/edit-plan",
+    "/api/movie/{slug}/output/{filename}",
+    "/api/movie/{slug}/scene/{scene_id}/preview",
+    "/api/ops/{op_id}",
+    "/api/peers",
+    "/api/process/{pid}",
+    "/api/quick/gens",
+    "/api/quick/history",
+    "/api/quick/loras",
+    "/api/quick/presets",
+    "/api/quick/preview/{gid}",
+    "/api/quick/relay-log",
+    "/api/rollout/drain",
+    "/api/runtime/versions",
+    "/api/status",
+    "/api/storage/audit",
+    "/api/studio/aspects",
+    "/api/studio/collections",
+    "/api/studio/feed",
+    "/api/studio/fonts",
+    "/api/studio/kept-thumb/{name}",
+    "/api/studio/prompts",
+    "/api/studio/remixes",
+    "/api/studio/saved",
+    "/api/studio/stats",
+    "/api/studio/styles",
+    "/api/studio/view",
+    "/api/system/history",
+    "/api/system/telemetry",
+    "/api/vram",
+    "/api/vram/asks",
+    "/api/vram/occupants",
+    "/api/vram/plan",
+    "/api/vram/tenants",
+})
+
+_COMPACT_MODEL_FIELDS = (
+    "modelKey", "displayName", "name", "filename", "type", "format",
+    "paramsString", "architecture", "quantization", "sizeBytes",
+    "maxContextLength", "vision", "trainedForToolUse", "runtime", "loaded",
+)
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers (loopback only, no redirects, no proxies)
+# ---------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("AMM gateways must not redirect")
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+
+
+def http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"Refusing non-loopback AMM URL: {url}")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers = dict(headers or {})
+    if data is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with _opener().open(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"AMM response exceeded {max_bytes} byte cap")
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.status, hdrs, raw
+
+
+def http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> Any:
+    _, _, raw = http_request(url, method=method, body=body, headers=headers, timeout=timeout)
+    if not raw:
+        return None
+    return json.loads(raw.decode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Config, mesh, and peer discovery
+# ---------------------------------------------------------------------------
+
+def _parse_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def load_mesh() -> dict[str, Any]:
+    if not MESH_JSON_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(MESH_JSON_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_client_config() -> dict[str, Any]:
+    if not CLIENT_CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CLIENT_CONFIG_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_client_config(cfg: dict[str, Any]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CLIENT_CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CLIENT_CONFIG_PATH)
+
+
+def launchd_label(host: str) -> str:
+    return f"me.unattached.amm-peer.{host}"
+
+
+def launchd_plist_path(host: str) -> Path:
+    return HOME / "Library" / "LaunchAgents" / f"{launchd_label(host)}.plist"
+
+
+def peer_key_path(host: str) -> Path:
+    return HOME / ".ssh" / f"amm-peer-{host}"
+
+
+def peer_env_path(host: str) -> Path:
+    return PEERS_DIR / f"{host}.env"
+
+
+def list_peer_configs(peers_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = Path(peers_dir) if peers_dir is not None else PEERS_DIR
+    if not root.is_dir():
+        return []
+    mesh_members = (load_mesh().get("members") or {})
+    rows: list[dict[str, Any]] = []
+    for env_file in sorted(root.glob("*.env")):
+        name = env_file.stem
+        if not SAFE_NAME_RE.fullmatch(name) or name == "local":
+            continue
+        cfg = _parse_env(env_file)
+        port_raw = cfg.get("AMM_PEER_LOCAL_PORT", "")
+        if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+            continue
+        remote_raw = cfg.get("AMM_PEER_REMOTE_PORT", "8765")
+        if not remote_raw.isdigit() or not (1 <= int(remote_raw) <= 65535):
+            continue
+        port = int(port_raw)
+        role = (cfg.get("AMM_PEER_ROLE") or ("hub" if port == DEFAULT_HUB_PORT else "peer")).strip().lower()
+        if role not in ("hub", "peer"):
+            role = "peer"
+        mesh_info = mesh_members.get(name) if isinstance(mesh_members, dict) else None
+        wake_meta = mesh_info.get("wake") if isinstance(mesh_info, dict) else None
+        wakeable = (
+            (cfg.get("AMM_PEER_WAKEABLE") or "").strip().lower() in ("1", "true", "yes")
+            or bool(wake_meta)
+        )
+        rows.append({
+            "name": name,
+            "hostname": cfg.get("AMM_PEER_HOSTNAME", ""),
+            "user": cfg.get("AMM_PEER_USER", ""),
+            "ssh_port": int(cfg.get("AMM_PEER_SSH_PORT") or 22),
+            "local_port": port,
+            "remote_port": int(remote_raw),
+            "key": cfg.get("AMM_PEER_KEY", str(peer_key_path(name))),
+            "endpoint": f"http://127.0.0.1:{port}",
+            "role": role,
+            "wakeable": wakeable,
+            "wake_relay": (wake_meta or {}).get("relay") if isinstance(wake_meta, dict) else None,
+            "unit": launchd_label(name) if IS_MACOS else f"amm-peer-tunnel@{name}.service",
+        })
+    return rows
+
+
+def default_hub_name(peers_dir: Path | None = None) -> str:
+    client_cfg = load_client_config()
+    if client_cfg.get("hub") and SAFE_NAME_RE.fullmatch(str(client_cfg["hub"])):
+        return str(client_cfg["hub"])
+    cfgs = list_peer_configs(peers_dir)
+    for c in cfgs:
+        if c["role"] == "hub" or c["local_port"] == DEFAULT_HUB_PORT:
+            return c["name"]
+    return "local"
+
+
+def target_origin(target: str = "default", peers_dir: Path | None = None) -> tuple[str, str]:
+    """Resolve target name to (canonical_name, loopback_origin). Never accepts URLs."""
+    cfgs = {c["name"]: c for c in list_peer_configs(peers_dir)}
+    hub_name = default_hub_name(peers_dir)
+    if target in ("", "default", "hub"):
+        target = hub_name
+    if target == "local":
+        if hub_name != "local" and hub_name in cfgs:
+            return hub_name, cfgs[hub_name]["endpoint"]
+        return "local", os.environ.get("AMM_LOCAL_ORIGIN", "http://127.0.0.1:8765").rstrip("/")
+    if not isinstance(target, str) or not SAFE_NAME_RE.fullmatch(target):
+        raise ValueError("Target must be 'local', 'hub', or a configured peer name")
+    if target in cfgs:
+        return target, cfgs[target]["endpoint"]
+    raise ValueError(
+        f"No configured AMM peer named '{target}'. Configured: {sorted(cfgs) or ['local']}"
+    )
+
+
+def _service_state(cfg: dict[str, Any]) -> str:
+    unit = cfg["unit"]
+    try:
+        if IS_MACOS:
+            uid = os.getuid()
+            r = subprocess.run(
+                ["launchctl", "print", f"gui/{uid}/{unit}"],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode == 0:
+                return "active" if "state = running" in (r.stdout or "") else "activating"
+            r2 = subprocess.run(["launchctl", "list", unit], capture_output=True, text=True, timeout=2)
+            return "active" if r2.returncode == 0 else "inactive"
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            capture_output=True, text=True, timeout=2,
+        )
+        return (r.stdout or r.stderr or "unknown").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Fleet probing (combines direct tunnels + hub /api/fleet/status + wake metadata)
+# ---------------------------------------------------------------------------
+
+def _vram_tier(total_mb: float | None) -> str:
+    if not total_mb:
+        return "unknown"
+    if total_mb >= 20000:
+        return "high"
+    if total_mb >= 12000:
+        return "mid"
+    return "compact"
+
+
+def probe_node(cfg: dict[str, Any], *, timeout: float = 2.5) -> dict[str, Any]:
+    name = cfg["name"]
+    base = cfg["endpoint"]
+    unit_state = _service_state(cfg)
+    row: dict[str, Any] = {
+        "name": name,
+        "target": name,
+        "role": cfg.get("role", "peer"),
+        "hostname": cfg.get("hostname", ""),
+        "endpoint": base,
+        "chat_endpoint": f"{base}/v1",
+        "agent_endpoint": f"{base}/agent/v1",
+        "fleet_endpoint": f"{base}/fleet/v1" if cfg.get("role") == "hub" else None,
+        "fleet_agent_endpoint": f"{base}/fleet/agent/v1" if cfg.get("role") == "hub" else None,
+        "local_port": cfg["local_port"],
+        "unit": cfg["unit"],
+        "unit_state": unit_state,
+        "direct_tunnel": True,
+        "wakeable": bool(cfg.get("wakeable")),
+        "wake_relay": cfg.get("wake_relay"),
+        "online": False,
+        "state": "sleeping-wakeable" if cfg.get("wakeable") else "offline",
+        "latency_ms": None,
+        "gpu": None,
+        "loaded_models": [],
+        "agent_models": [],
+        "busy": None,
+        "free_mb": 0.0,
+        "used_mb": 0.0,
+        "total_mb": 0.0,
+        "reclaimable_mb": 0.0,
+        "effective_free_mb": 0.0,
+        "vram_tier": "unknown",
+        "claims": 0,
+        "busy_tenants": [],
+        "gpu_leases": 0,
+        "brake": None,
+        "game_mode": None,
+        "clear": False,
+        "git_sha": None,
+        "capabilities": {},
+        "error": None,
+        "checked_at": time.time(),
+    }
+    t0 = time.monotonic()
+    try:
+        st = http_json(f"{base}/api/status", timeout=timeout)
+        row["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        row["online"] = True
+        row["state"] = "online"
+        row["git_sha"] = st.get("git_sha")
+        if isinstance(st.get("capabilities"), dict):
+            row["capabilities"] = st["capabilities"]
+        row["game_mode"] = st.get("game_mode")
+        gpu = st.get("gpu") or {}
+        if gpu:
+            row["gpu"] = {
+                "name": gpu.get("name"),
+                "used_mb": gpu.get("used_mb"),
+                "total_mb": gpu.get("total_mb"),
+                "util": gpu.get("util"),
+                "temperature_c": gpu.get("temperature_c"),
+            }
+            total_mb = float(gpu.get("total_mb") or 0.0)
+            used_mb = float(gpu.get("used_mb") or 0.0)
+            row["total_mb"] = round(total_mb, 1)
+            row["used_mb"] = round(used_mb, 1)
+            row["free_mb"] = round(max(0.0, total_mb - used_mb), 1)
+            row["vram_tier"] = _vram_tier(total_mb)
+
+        llm = (st.get("engines") or {}).get("llm") or {}
+        loaded = llm.get("loaded") or []
+        row["loaded_models"] = [
+            m.get("key") or m.get("modelKey") or m.get("identifier") or str(m)
+            if isinstance(m, dict) else str(m)
+            for m in loaded
+        ]
+        active_work = any(
+            r.get("state") in ("queued", "running", "loading")
+            for group in ("jobs", "ops")
+            for r in (st.get(group) or [])
+            if isinstance(r, dict)
+        )
+        model_states = [m.get("status") for m in loaded if isinstance(m, dict)]
+
+        try:
+            occ = http_json(f"{base}/api/gpu/occupancy", timeout=timeout)
+            if isinstance(occ, dict):
+                gov = occ.get("governor") or {}
+                brake = gov.get("brake")
+                claims = [
+                    c for c in (gov.get("claims") or [])
+                    if isinstance(c, dict)
+                    and c.get("state") in ("reserved", "running", None)
+                    and not c.get("idle_resident")
+                ]
+                tenants = [t for t in (occ.get("tenants") or []) if isinstance(t, dict)]
+                busy_tenants = [
+                    t.get("name") for t in tenants
+                    if t.get("busy") is True
+                    or ((t.get("held_mb") is None or float(t.get("held_mb") or 0.0) > 0.0)
+                        and (t.get("busy") is not False or t.get("recent") is True))
+                ]
+                reclaimable_mb = sum(
+                    float(t.get("held_mb") or 0.0)
+                    for t in tenants
+                    if t.get("movable") and t.get("busy") is False and not t.get("recent")
+                )
+                leases = [
+                    l for l in (occ.get("gpu_leases") or [])
+                    if isinstance(l, dict) and l.get("state") in ("pending", "active", "expired_on_card")
+                ]
+                if occ.get("free_mb") is not None:
+                    row["free_mb"] = round(float(occ["free_mb"]), 1)
+                row["reclaimable_mb"] = round(reclaimable_mb, 1)
+                row["claims"] = len(claims)
+                row["busy_tenants"] = busy_tenants
+                row["gpu_leases"] = len(leases)
+                row["brake"] = brake
+                clear_occ = (not brake) and not claims and not busy_tenants and not leases
+                row["effective_free_mb"] = round(
+                    row["free_mb"] + (reclaimable_mb if clear_occ else 0.0), 1
+                )
+                busy_flag = (
+                    True if active_work or (st.get("benchmark") or {}).get("running")
+                    or claims or leases or busy_tenants
+                    or any(s in ("busy", "generating", "loading") for s in model_states)
+                    else None if (loaded and (not model_states or any(s != "idle" for s in model_states)))
+                    else False
+                )
+                row["busy"] = busy_flag
+                row["clear"] = bool(clear_occ and busy_flag is False)
+        except Exception:
+            pass
+
+        try:
+            am = http_json(f"{base}/agent/v1/models", timeout=timeout)
+            row["agent_models"] = [
+                {"id": r.get("id"), "context_length": r.get("context_length")}
+                for r in (am.get("data") or [])
+                if isinstance(r, dict) and r.get("id")
+            ]
+        except Exception:
+            pass
+    except Exception as exc:
+        row["error"] = str(exc)[:180]
+    return row
+
+
+def fleet_snapshot(peers_dir: Path | None = None, *, force: bool = False) -> dict[str, Any]:
+    cfgs = list_peer_configs(peers_dir)
+    hub_name = default_hub_name(peers_dir)
+    mesh = load_mesh()
+    mesh_members = mesh.get("members") if isinstance(mesh.get("members"), dict) else {}
+
+    # Include local AMM gateway as hub when no remote hub peer is configured
+    # (e.g. running wamm directly on venge, sd, or alienware).
+    if hub_name == "local" and not any(c["name"] == "local" for c in cfgs):
+        cfgs.insert(0, {
+            "name": "local",
+            "hostname": "127.0.0.1",
+            "user": os.environ.get("USER", ""),
+            "ssh_port": 22,
+            "local_port": DEFAULT_HUB_PORT,
+            "remote_port": DEFAULT_HUB_PORT,
+            "key": "",
+            "endpoint": os.environ.get("AMM_LOCAL_ORIGIN", "http://127.0.0.1:8765").rstrip("/"),
+            "role": "hub",
+            "wakeable": False,
+            "wake_relay": None,
+            "unit": "amm.service",
+        })
+
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(cfgs)))) as pool:
+        direct_nodes = list(pool.map(probe_node, cfgs))
+
+    by_name = {n["name"]: n for n in direct_nodes}
+
+    # Enrich with any peers known to the hub that don't have a direct local tunnel yet.
+    hub_node = by_name.get(hub_name)
+    if hub_node and hub_node.get("online"):
+        try:
+            q = "?force=true" if force else ""
+            hub_fleet = http_json(f"{hub_node['endpoint']}/api/fleet/status{q}", timeout=4.0)
+            for hn in (hub_fleet or {}).get("nodes") or []:
+                t = hn.get("target") or hn.get("name")
+                if not t or t == "local" or t in by_name:
+                    continue
+                wake_meta = (mesh_members.get(t) or {}).get("wake") if isinstance(mesh_members.get(t), dict) else None
+                by_name[t] = {
+                    **hn,
+                    "name": t,
+                    "target": t,
+                    "role": "peer",
+                    "direct_tunnel": False,
+                    "via_hub": hub_name,
+                    "endpoint": hub_node["endpoint"],
+                    "chat_endpoint": f"{hub_node['endpoint']}/v1",
+                    "agent_endpoint": f"{hub_node['endpoint']}/agent/v1",
+                    "request_headers": {"X-AMM-Target": f"peer:{t}"},
+                    "wakeable": bool(wake_meta),
+                    "wake_relay": (wake_meta or {}).get("relay") if isinstance(wake_meta, dict) else None,
+                    "state": "online" if hn.get("online") else ("sleeping-wakeable" if wake_meta else "offline"),
+                }
+        except Exception:
+            pass
+
+    # Stable ordering: hub first, then alphabetical.
+    ordered = sorted(
+        by_name.values(),
+        key=lambda n: (0 if n["name"] == hub_name else 1, n["name"]),
+    )
+    hub_origin = hub_node["endpoint"] if hub_node else "http://127.0.0.1:8765"
+    return {
+        "client_host": socket.gethostname(),
+        "platform": platform.system(),
+        "hub": hub_name,
+        "endpoints": {
+            "hub_api": hub_origin,
+            "fleet_chat": f"{hub_origin}/fleet/v1",
+            "fleet_agent": f"{hub_origin}/fleet/agent/v1",
+            "hub_chat": f"{hub_origin}/v1",
+            "hub_agent": f"{hub_origin}/agent/v1",
+        },
+        "nodes": ordered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Forward-only SSH tunnel management (launchd on macOS, systemd on Linux)
+# ---------------------------------------------------------------------------
+
+def _port_in_use(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.4)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
+def _resolve_ssh_alias(host: str) -> tuple[str, str, int]:
+    """Resolve hostname, user, port via `ssh -G` with mesh.json fallback."""
+    mesh_members = (load_mesh().get("members") or {})
+    mesh_entry = mesh_members.get(host) if isinstance(mesh_members, dict) else None
+    hostname = (mesh_entry or {}).get("ip", "")
+    user = (mesh_entry or {}).get("user", "") or os.environ.get("USER", "julian")
+    port = 22
+    try:
+        r = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            parsed: dict[str, str] = {}
+            for line in r.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2:
+                    parsed[parts[0].lower()] = parts[1].strip()
+            h = parsed.get("hostname", "")
+            if h and h != host:
+                hostname = h
+            elif not hostname and h:
+                hostname = h
+            if parsed.get("user"):
+                user = parsed["user"]
+            if parsed.get("port", "").isdigit():
+                port = int(parsed["port"])
+    except Exception:
+        pass
+    if not hostname:
+        hostname = host
+    return hostname, user, port
+
+
+def render_launchd_plist(
+    *,
+    host: str,
+    hostname: str,
+    user: str,
+    ssh_port: int,
+    local_port: int,
+    remote_port: int,
+    key_path: Path,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    h = home or HOME
+    ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+    log_path = str(h / "Library" / "Logs" / f"amm-peer-{host}.log")
+    return {
+        "Label": launchd_label(host),
+        "ProgramArguments": [
+            ssh_bin,
+            "-F", "/dev/null",
+            "-N", "-T",
+            "-i", str(key_path),
+            "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes",
+            "-o", f"UserKnownHostsFile={h}/.ssh/known_hosts {h}/.ssh/weft-mesh_known_hosts",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=yes",
+            "-l", user,
+            "-p", str(ssh_port),
+            "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+            hostname,
+        ],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 10,
+        "StandardOutPath": log_path,
+        "StandardErrorPath": log_path,
+    }
+
+
+def _install_systemd_template_if_missing() -> None:
+    unit_dir = HOME / ".config/systemd/user"
+    unit_path = unit_dir / "amm-peer-tunnel@.service"
+    if unit_path.exists():
+        return
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(
+        """[Unit]
+Description=AMM peer tunnel to %i (loopback forward to its AMM gateway)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/amm/peers/%i.env
+ExecStart=/usr/bin/ssh -F /dev/null -N -T \\
+    -i ${AMM_PEER_KEY} -o IdentitiesOnly=yes -o BatchMode=yes \\
+    -o "UserKnownHostsFile=%h/.ssh/known_hosts %h/.ssh/weft-mesh_known_hosts" \\
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \\
+    -o ConnectTimeout=10 -o StrictHostKeyChecking=yes \\
+    -l ${AMM_PEER_USER} -p ${AMM_PEER_SSH_PORT} \\
+    -L 127.0.0.1:${AMM_PEER_LOCAL_PORT}:127.0.0.1:${AMM_PEER_REMOTE_PORT} \\
+    ${AMM_PEER_HOSTNAME}
+Restart=always
+RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=120
+
+[Install]
+WantedBy=default.target
+""",
+        encoding="utf-8",
+    )
+
+
+def start_tunnel_service(cfg: dict[str, Any]) -> None:
+    host = cfg["name"]
+    if IS_MACOS:
+        plist_path = launchd_plist_path(host)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        (HOME / "Library/Logs").mkdir(parents=True, exist_ok=True)
+        doc = render_launchd_plist(
+            host=host,
+            hostname=cfg["hostname"],
+            user=cfg["user"],
+            ssh_port=cfg["ssh_port"],
+            local_port=cfg["local_port"],
+            remote_port=cfg["remote_port"],
+            key_path=Path(cfg["key"]),
+        )
+        with open(plist_path, "wb") as fh:
+            plistlib.dump(doc, fh)
+        domain = f"gui/{os.getuid()}"
+        label = launchd_label(host)
+        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
+        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+            r2 = subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, text=True)
+            if r2.returncode != 0:
+                raise RuntimeError(f"launchctl failed for {label}: {(r2.stderr or r.stderr).strip()}")
+    else:
+        _install_systemd_template_if_missing()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", f"amm-peer-tunnel@{host}.service"], check=True)
+        subprocess.run(["systemctl", "--user", "restart", f"amm-peer-tunnel@{host}.service"], check=True)
+
+
+def stop_tunnel_service(host: str, *, remove_unit: bool = False) -> None:
+    if IS_MACOS:
+        plist_path = launchd_plist_path(host)
+        domain = f"gui/{os.getuid()}"
+        label = launchd_label(host)
+        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+        if remove_unit:
+            plist_path.unlink(missing_ok=True)
+    else:
+        verb = "disable" if remove_unit else "stop"
+        args = ["systemctl", "--user", verb]
+        if remove_unit:
+            args.append("--now")
+        args.append(f"amm-peer-tunnel@{host}.service")
+        subprocess.run(args, capture_output=True)
+
+
+def _restricted_ssh_cmd(cfg: dict[str, Any], ssh_opts: list[str], remote_cmd: list[str] | None = None) -> list[str]:
+    cmd = [
+        shutil.which("ssh") or "/usr/bin/ssh",
+        "-F", "/dev/null",
+        "-i", cfg["key"],
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", f"UserKnownHostsFile={HOME}/.ssh/known_hosts {HOME}/.ssh/weft-mesh_known_hosts",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=yes",
+        "-l", cfg["user"],
+        "-p", str(cfg["ssh_port"]),
+        *ssh_opts,
+        cfg["hostname"],
+    ]
+    if remote_cmd:
+        cmd.extend(remote_cmd)
+    return cmd
+
+
+def check_peer_security(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Prove the forward-only key authenticates, refuses commands, refuses port 22, and refuses -R."""
+    host = cfg["name"]
+    checks: dict[str, Any] = {"host": host, "ok": False, "checks": {}}
+
+    # 1. Command refusal
+    r = subprocess.run(_restricted_ssh_cmd(cfg, ["-T"], ["id"]), capture_output=True, text=True, timeout=15)
+    combined = (r.stdout or "") + (r.stderr or "")
+    if "uid=" in combined:
+        checks["error"] = f"FAIL: peer key executed remote command on {host}"
+        return checks
+    if r.returncode == 255:
+        checks["error"] = f"SSH transport/auth error before command refusal: {combined.strip()[:200]}"
+        return checks
+    checks["checks"]["command_refused"] = True
+
+    # 2. Forbidden forward refusal (remote port 22)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        probe_port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        _restricted_ssh_cmd(cfg, ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{probe_port}:127.0.0.1:22"]),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(2.0)
+        if proc.poll() is not None:
+            checks["error"] = f"cannot connect to {host} with peer key"
+            return checks
+        banner = ""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.5)
+            try:
+                sock.connect(("127.0.0.1", probe_port))
+                banner = sock.recv(16).decode("latin1", errors="ignore")
+            except Exception:
+                pass
+        if banner.startswith("SSH-"):
+            checks["error"] = f"FAIL: peer key forwarded to {host}:22"
+            return checks
+        checks["checks"]["other_ports_refused"] = True
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+
+    # 3. Reverse forward refusal (permitlisten="none")
+    rev_port = 40000 + (os.getpid() % 15000)
+    rproc = subprocess.Popen(
+        _restricted_ssh_cmd(cfg, ["-N", "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{rev_port}:127.0.0.1:22"]),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(2.0)
+        if rproc.poll() is None:
+            checks["error"] = f"FAIL: peer key opened reverse port forward on {host}"
+            return checks
+        checks["checks"]["reverse_forward_refused"] = True
+    finally:
+        if rproc.poll() is None:
+            rproc.terminate()
+            try:
+                rproc.wait(timeout=3)
+            except Exception:
+                rproc.kill()
+
+    checks["ok"] = True
+    return checks
+
+
+_REMOTE_AUTH_ADD_PY = """
+import fcntl, json, os, pathlib, sys, tempfile
+payload = json.loads(sys.stdin.read())
+pubkey = payload["pubkey"]
+line = payload["line"]
+if not pubkey or len(pubkey) < 32 or not line or "\\n" in line:
+    sys.exit("wamm: invalid key payload")
+ssh_dir = pathlib.Path.home() / ".ssh"
+ssh_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+lock_path = ssh_dir / ".authorized_keys.amm-peer.lock"
+with open(lock_path, "w", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    ak = ssh_dir / "authorized_keys"
+    existing = ak.read_text(encoding="utf-8", errors="replace").splitlines() if ak.exists() else []
+    kept = [ln for ln in existing if pubkey not in ln]
+    kept.append(line)
+    out = "\\n".join(kept) + "\\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".authorized_keys.amm-peer.", dir=str(ssh_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, ak)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+""".strip()
+
+
+def provision_peer(
+    host: str,
+    *,
+    local_port: int,
+    role: str = "peer",
+    remote_port: int = 8765,
+    wakeable: bool = False,
+    skip_offline: bool = False,
+    wake_first: bool = False,
+) -> dict[str, Any]:
+    if not SAFE_NAME_RE.fullmatch(host) or host == "local":
+        raise ValueError(f"Invalid peer alias: {host}")
+    if role not in ("hub", "peer"):
+        raise ValueError("role must be hub or peer")
+
+    existing = {c["name"]: c for c in list_peer_configs()}
+    if _port_in_use(local_port) and host not in existing:
+        raise RuntimeError(f"Local port {local_port} is already in use; choose another port")
+
+    hostname, user, ssh_port = _resolve_ssh_alias(host)
+    key = peer_key_path(host)
+    key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not key.exists():
+        subprocess.run(
+            [
+                "ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                "-C", f"amm-peer@{socket.gethostname()}->{host}",
+                "-f", str(key),
+            ],
+            check=True,
+        )
+    os.chmod(key, 0o600)
+
+    pub_line = Path(f"{key}.pub").read_text(encoding="utf-8").strip()
+    parts = pub_line.split()
+    if len(parts) < 2 or len(parts[1]) < 32:
+        raise RuntimeError(f"Invalid public key at {key}.pub")
+    pubkey_blob = parts[1]
+    opts = f'restrict,port-forwarding,permitopen="127.0.0.1:{remote_port}",permitlisten="none",command="/bin/false"'
+    auth_line = f"{opts} {pub_line}"
+
+    if wake_first and wakeable:
+        wake_peer(host, wait_amm=False)
+
+    # Install forward-only key via normal SSH alias using shell-agnostic python3
+    # (works identically on bash, zsh, and alienware's fish login shell).
+    script_b64 = base64.b64encode(_REMOTE_AUTH_ADD_PY.encode("utf-8")).decode("ascii")
+    remote_cmd = f"python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' {script_b64}"
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote_cmd]
+    res = subprocess.run(
+        ssh_cmd,
+        input=json.dumps({"pubkey": pubkey_blob, "line": auth_line}),
+        capture_output=True, text=True, timeout=20,
+    )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        if skip_offline:
+            return {
+                "host": host,
+                "provisioned": False,
+                "skipped_offline": True,
+                "local_port": local_port,
+                "role": role,
+                "error": err[:200] or "host unreachable",
+            }
+        raise RuntimeError(f"Failed to install forward-only key on {host}: {err[:240]}")
+
+    PEERS_DIR.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"AMM_PEER_HOSTNAME={hostname}",
+        f"AMM_PEER_USER={user}",
+        f"AMM_PEER_SSH_PORT={ssh_port}",
+        f"AMM_PEER_LOCAL_PORT={local_port}",
+        f"AMM_PEER_REMOTE_PORT={remote_port}",
+        f"AMM_PEER_KEY={key}",
+        f"AMM_PEER_ROLE={role}",
+    ]
+    if wakeable:
+        lines.append("AMM_PEER_WAKEABLE=1")
+    env_p = peer_env_path(host)
+    env_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(env_p, 0o600)
+
+    cfg = next(c for c in list_peer_configs() if c["name"] == host)
+    start_tunnel_service(cfg)
+    sec = check_peer_security(cfg)
+    if not sec.get("ok"):
+        raise RuntimeError(f"Security check failed for {host}: {sec.get('error')}")
+
+    # Briefly wait for the tunnel to bind and answer /api/status.
+    probe = None
+    for _ in range(8):
+        probe = probe_node(cfg, timeout=2.0)
+        if probe.get("online"):
+            break
+        time.sleep(0.75)
+
+    return {
+        "host": host,
+        "provisioned": True,
+        "role": role,
+        "local_port": local_port,
+        "endpoint": cfg["endpoint"],
+        "security": sec["checks"],
+        "online": bool(probe and probe.get("online")),
+        "gpu": (probe or {}).get("gpu"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wake-on-demand (delegated cleanly to weft-fabric `wagent wake`)
+# ---------------------------------------------------------------------------
+
+def wake_peer(
+    host: str,
+    *,
+    full_speed: bool = False,
+    lease_sec: int = 300,
+    timeout: int = 90,
+    wait_amm: bool = True,
+) -> dict[str, Any]:
+    if not SAFE_NAME_RE.fullmatch(host):
+        raise ValueError(f"Invalid peer name: {host}")
+    wagent_bin = shutil.which("wagent") or str(HOME / ".local/bin/wagent")
+    if not Path(wagent_bin).exists():
+        raise RuntimeError("wagent not found on PATH; cannot wake sleeping mesh member")
+
+    cmd = [wagent_bin, "wake", host, "--timeout", str(int(timeout)), "--lease", str(int(lease_sec))]
+    if full_speed:
+        cmd.append("--full-speed")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=max(30, int(timeout) + 20))
+    out = {
+        "host": host,
+        "wagent_rc": r.returncode,
+        "wagent_output": (r.stdout or "").strip(),
+        "wagent_error": (r.stderr or "").strip(),
+        "amm_online": False,
+    }
+    if r.returncode != 0:
+        return out
+
+    cfgs = {c["name"]: c for c in list_peer_configs()}
+    if wait_amm and host in cfgs:
+        cfg = cfgs[host]
+        # Restart tunnel immediately instead of waiting for launchd/systemd backoff.
+        try:
+            start_tunnel_service(cfg)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            p = probe_node(cfg, timeout=2.5)
+            if p.get("online"):
+                out["amm_online"] = True
+                out["gpu"] = p.get("gpu")
+                out["loaded_models"] = p.get("loaded_models")
+                out["endpoint"] = p.get("endpoint")
+                break
+            time.sleep(1.5)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# AMM high-level operations (shared by CLI and MCP)
+# ---------------------------------------------------------------------------
+
+def api_call(
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    method: str | None = None,
+    target: str = "default",
+    timeout: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        raise ValueError("Expected an AMM API path starting with /")
+    _, origin = target_origin(target)
+    req_method = method or ("POST" if payload is not None else "GET")
+    try:
+        return http_json(f"{origin}{path}", method=req_method, body=payload, headers=headers, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"AMM [{target}] {path}: HTTP {exc.code}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"AMM [{target}] is unreachable via {origin} ({exc.reason}). Check `wamm tunnels status`."
+        ) from exc
+
+
+def wait_op(op_id: str, *, target: str = "default", timeout: float = 900.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    op: Any = None
+    quoted = urllib.parse.quote(str(op_id), safe="")
+    while time.monotonic() < deadline:
+        op = api_call(f"/api/ops/{quoted}", target=target, timeout=15.0)
+        if isinstance(op, dict) and op.get("state") in ("done", "failed"):
+            return op
+        time.sleep(2.0)
+    return {"state": "timeout", "op": op}
+
+
+def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
+    import io
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI capability validation (mirrors amm/daemon/mcp_capabilities.py)
+# ---------------------------------------------------------------------------
+
+def _exclusion_for(path: str) -> str | None:
+    if path.startswith("/api/studio/private/"):
+        return "Private Studio content is owner-only by the existing privacy contract."
+    return MCP_EXCLUSIONS.get(path)
+
+
+def _is_read_only_route(path: str, method: str, operation: dict[str, Any]) -> bool:
+    return method == "get" and path not in MCP_ACTION_GETS and (
+        path in MCP_READ_ONLY_PATHS or operation.get("x-mcp-read-only") is True
+    )
+
+
+def _private_argument(value: Any, field: str = "") -> bool:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k in ("private", "private_files") and v:
+                return True
+            if _private_argument(v, k):
+                return True
+    elif isinstance(value, list):
+        return any(_private_argument(item, field) for item in value)
+    elif isinstance(value, str) and field in (
+        "filename", "subfolder", "image_name", "image_names", "path", "files", "gid", "gids"
+    ):
+        norm = urllib.parse.unquote(value).replace("\\", "/")
+        return "private" in norm.split("/") or norm.startswith("private:")
+    return False
+
+
+def openapi_catalog(target: str = "default", search: str = "", detail: bool = False) -> dict[str, Any]:
+    doc = api_call("/openapi.json", target=target, timeout=8.0)
+    methods = {"get", "post", "put", "patch", "delete"}
+    rows = []
+    for path, path_methods in (doc.get("paths") or {}).items():
+        if not path.startswith("/api/"):
+            continue
+        for method, op in path_methods.items():
+            if method not in methods:
+                continue
+            name = op.get("operationId", f"{method}:{path}")
+            desc = op.get("description") or op.get("summary", "")
+            if search and search.lower() not in f"{name} {path} {desc}".lower():
+                continue
+            excl = _exclusion_for(path)
+            row: dict[str, Any] = {
+                "operation": name,
+                "method": method.upper(),
+                "path": path,
+                "description": desc,
+                "read_only": _is_read_only_route(path, method, op),
+                "available": not bool(excl),
+            }
+            if excl:
+                row["reason"] = excl
+            if detail:
+                row["parameters"] = op.get("parameters", [])
+                row["requestBody"] = op.get("requestBody")
+            rows.append(row)
+    res: dict[str, Any] = {"operations": rows, "total": len(rows)}
+    if detail:
+        res["components"] = doc.get("components", {})
+    return res
+
+
+def openapi_invoke(
+    operation_id: str,
+    *,
+    path_parameters: dict[str, Any] | None = None,
+    query: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    read_only: bool = False,
+    target: str = "default",
+) -> Any:
+    doc = api_call("/openapi.json", target=target, timeout=8.0)
+    methods = {"get", "post", "put", "patch", "delete"}
+    matches = [
+        (p, m, o)
+        for p, pm in (doc.get("paths") or {}).items()
+        for m, o in pm.items()
+        if p.startswith("/api/") and m in methods and o.get("operationId", f"{m}:{p}") == operation_id
+    ]
+    if len(matches) != 1:
+        raise ValueError("Unknown or ambiguous operation; discover current capabilities first")
+    path, method, op = matches[0]
+    excl = _exclusion_for(path)
+    if excl:
+        raise ValueError(excl)
+    if read_only and not _is_read_only_route(path, method, op):
+        raise ValueError("This operation changes state; use amm_api_action")
+
+    params = {"path": path_parameters or {}, "query": query or {}}
+    known: dict[str, set[str]] = {"path": set(), "query": set()}
+    for parameter in op.get("parameters", []):
+        where, name = parameter["in"], parameter["name"]
+        if where not in known:
+            raise ValueError("Unsupported non-path/query API parameter")
+        known[where].add(name)
+        if name not in params[where]:
+            if parameter.get("required"):
+                raise ValueError(f"Missing {where} parameter: {name}")
+            continue
+        if where == "path":
+            raw = str(params["path"][name])
+            if raw in (".", "..") or any(c in raw for c in ("/", "\\", "%", "?", "#")):
+                raise ValueError("Unsafe path parameter")
+            path = path.replace("{" + name + "}", urllib.parse.quote(raw, safe=""))
+    for where in known:
+        unknown = set(params[where]) - known[where]
+        if unknown:
+            raise ValueError(f"Unknown {where} parameter(s): {sorted(unknown)}")
+
+    if _private_argument(params) or _private_argument(body):
+        raise ValueError("Private Studio arguments are not exposed through MCP")
+    if isinstance(body, dict) and body.get("on_contention") not in (None, "ask", "cancel"):
+        raise ValueError("MCP may ask the owner or cancel contention; it cannot auto-approve eviction")
+
+    if params["query"]:
+        values = {k: str(v).lower() if isinstance(v, bool) else v for k, v in params["query"].items()}
+        path += "?" + urllib.parse.urlencode(values, doseq=True)
+
+    _, origin = target_origin(target)
+    status, hdrs, raw = http_request(
+        origin + path,
+        method=method.upper(),
+        body=body,
+        timeout=600.0 if method != "get" else 30.0,
+        max_bytes=8 * 1024 * 1024,
+    )
+    ctype = (hdrs.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype == "text/event-stream":
+        raise ValueError("Streaming response requires a streaming client")
+    if ctype == "application/json":
+        return json.loads(raw.decode("utf-8")) if raw else None
+    return {
+        "status": status,
+        "url": origin + path,
+        "mime_type": ctype,
+        "bytes": len(raw),
+        "base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stdio MCP server (zero external dependencies, full ToolAnnotations)
+# ---------------------------------------------------------------------------
+
+def _log_mcp_usage(tool_name: str, ok: bool, duration_ms: int, error_type: str = "") -> None:
+    try:
+        USAGE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        row: dict[str, Any] = {
+            "t": round(time.time(), 3),
+            "server": "wamm",
+            "tool": tool_name,
+            "ok": ok,
+            "duration_ms": duration_ms,
+        }
+        if error_type:
+            row["error_type"] = error_type
+        with open(USAGE_LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+        try:
+            os.chmod(USAGE_LOG_PATH, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _mcp_tool_defs() -> list[dict[str, Any]]:
+    ro = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+    rw = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+    dest = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
+    return [
+        {
+            "name": "amm_fleet_status",
+            "description": (
+                "Discover all AMM GPUs reachable from this client (hub venge RTX 4090 plus peers sd RTX 3090 "
+                "and alienware RTX 3080 WoWLAN), VRAM headroom, loaded models, tunnel state, wakeability, "
+                "and local OpenAI /fleet/v1 endpoints."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"force": {"type": "boolean", "default": False}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_status",
+            "description": "Detailed live status of target AMM GPU node (defaults to hub, e.g. 'venge'; also 'sd', 'alienware').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_gpu_occupancy",
+            "description": "Inspect VRAM processes, engine tenants, governor claims, and leases on target GPU node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_list_models",
+            "description": "List installed models on target GPU node (kind='llm'|'image'|'checkpoint').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "default": "llm"},
+                    "detail": {"type": "boolean", "default": False},
+                    "target": {"type": "string", "default": "default"},
+                },
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_fleet_models_matrix",
+            "description": "Cross-fleet matrix of installed and loaded models across venge, sd, and alienware.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"force": {"type": "boolean", "default": False}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_wake_peer",
+            "description": (
+                "Wake a sleeping WoWLAN GPU peer (e.g. 'alienware') via Weft Fabric `wagent wake` "
+                "(relayed through venge when off-LAN) and wait for its AMM gateway to come online."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": {"type": "string", "default": "alienware"},
+                    "full_speed": {"type": "boolean", "default": False},
+                    "lease_sec": {"type": "integer", "default": 300},
+                    "wait_amm": {"type": "boolean", "default": True},
+                },
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_load_llm",
+            "description": "Load an installed LLM on target GPU node under its AMM policy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": {"type": "string"},
+                    "context": {"type": "integer", "default": 0},
+                    "wait": {"type": "boolean", "default": True},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["model"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_switch_task",
+            "description": "Prepare target GPU node for a task ('llm-chat'|'image-gen'|'video-gen'|'enhance').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "model": {"type": "string", "default": ""},
+                    "wait": {"type": "boolean", "default": True},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["task"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_vram_release",
+            "description": "Release one confirmed-idle AMM engine on target (guarded idle_only=true; never interrupts active work).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tenant": {"type": "string"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["tenant"],
+            },
+            "annotations": dest,
+        },
+        {
+            "name": "amm_fleet_place",
+            "description": "Choose the best GPU node across venge, sd, and alienware for compute, llm, or video; optionally reserve a lease.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "default": "compute"},
+                    "need_vram_mb": {"type": "integer", "default": 2048},
+                    "strength": {"type": "string", "default": "any"},
+                    "model": {"type": "string"},
+                    "prefer": {"type": "string", "default": "auto"},
+                    "allow_evict_idle": {"type": "boolean", "default": True},
+                    "reserve": {"type": "boolean", "default": False},
+                    "requester": {"type": "string", "default": "mac-mcp"},
+                    "ttl_sec": {"type": "integer", "default": 1800},
+                },
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_gpu_lease_release",
+            "description": "Release an external GPU lease acquired via amm_fleet_place(reserve=True).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": {"type": "string"},
+                    "target": {"type": "string", "default": "default"},
+                    "outcome": {"type": "string", "default": "done"},
+                },
+                "required": ["lease_id"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_inference_acquire",
+            "description": "Acquire a project-owned inference slot on target GPU node and return the Mac-local loopback /v1 and /agent/v1 URLs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": {"type": "string"},
+                    "capability": {"type": "string", "default": "vision"},
+                    "requester": {"type": "string", "default": "mac-mcp"},
+                    "context": {"type": "integer", "default": 8192},
+                    "ttl_sec": {"type": "integer", "default": 900},
+                    "wait": {"type": "boolean", "default": True},
+                    "workload": {"type": "string", "default": "interactive"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["model"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_inference_status",
+            "description": "Inspect or heartbeat an inference lease on target GPU node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": {"type": "string"},
+                    "heartbeat": {"type": "boolean", "default": False},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["lease_id"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_inference_release",
+            "description": "Release an inference lease on target GPU node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_id": {"type": "string"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["lease_id"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_quick_presets",
+            "description": "List Quick Studio image/video generation presets available on target (usually hub venge).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_gpu_history",
+            "description": "Read recent GPU VRAM, utilization, and temperature history on target GPU node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "default": "default"},
+                    "limit": {"type": "integer", "default": 60},
+                },
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_gen_status",
+            "description": "List active and recent Quick Studio image/video generations on target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_jobs",
+            "description": "List active and recent background AMM jobs (Video2X, enhance, etc.) on target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_studio_feed",
+            "description": "Read non-private Studio gallery feed items on target (limit/offset).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 20},
+                    "offset": {"type": "integer", "default": 0},
+                    "target": {"type": "string", "default": "default"},
+                },
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_bench_models",
+            "description": "Read capability-suite benchmark results for installed LLMs on target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "default": "default"}},
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_quick_generate",
+            "description": "Generate an image or video via AMM Quick Studio on target (defaults to venge 4090).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "preset": {"type": "string", "default": "z-image"},
+                    "aspect": {"type": "string"},
+                    "negative": {"type": "string"},
+                    "steps": {"type": "integer"},
+                    "cfg": {"type": "number"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["prompt"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_translate",
+            "description": "Translate text using AMM's local Hy-MT2 translator on target GPU.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "target_language": {"type": "string", "default": "English"},
+                    "refine": {"type": "boolean", "default": False},
+                    "force": {"type": "boolean", "default": True},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["text"],
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_game_mode",
+            "description": "Inspect or toggle AMM Game Mode on target GPU node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                    "release_idle": {"type": "boolean", "default": True},
+                    "target": {"type": "string", "default": "default"},
+                },
+            },
+            "annotations": rw,
+        },
+        {
+            "name": "amm_capabilities",
+            "description": "Discover all live AMM HTTP API operations on target GPU node via its OpenAPI schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "search": {"type": "string", "default": ""},
+                    "detail": {"type": "boolean", "default": False},
+                    "target": {"type": "string", "default": "default"},
+                },
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_api_read",
+            "description": "Invoke a reviewed read-only AMM API operation discovered via amm_capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string"},
+                    "path_parameters": {"type": "object"},
+                    "query": {"type": "object"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["operation"],
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_api_action",
+            "description": "Execute a non-private AMM API mutation discovered via amm_capabilities (respects owner contention & privacy rules).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string"},
+                    "path_parameters": {"type": "object"},
+                    "query": {"type": "object"},
+                    "body": {"type": "object"},
+                    "target": {"type": "string", "default": "default"},
+                },
+                "required": ["operation"],
+            },
+            "annotations": dest,
+        },
+    ]
+
+
+def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
+    a = args or {}
+    target = str(a.get("target") or "default")
+
+    if name == "amm_fleet_status":
+        return fleet_snapshot(force=bool(a.get("force", False)))
+    if name == "amm_status":
+        return {"target": target, **api_call("/api/status", target=target)}
+    if name == "amm_gpu_occupancy":
+        return {"target": target, **api_call("/api/gpu/occupancy", target=target)}
+    if name == "amm_list_models":
+        kind = str(a.get("kind") or "llm")
+        detail = bool(a.get("detail", False))
+        rows = api_call("/api/models?" + urllib.parse.urlencode({"kind": kind}), target=target)
+        if detail or not isinstance(rows, list):
+            return rows
+        return [
+            {k: r[k] for k in _COMPACT_MODEL_FIELDS if k in r} if isinstance(r, dict) else r
+            for r in rows
+        ]
+    if name == "amm_fleet_models_matrix":
+        q = "?force=true" if a.get("force") else ""
+        return api_call(f"/api/fleet/models/matrix{q}", target="hub", timeout=10.0)
+    if name == "amm_wake_peer":
+        return wake_peer(
+            str(a.get("peer") or "alienware"),
+            full_speed=bool(a.get("full_speed", False)),
+            lease_sec=int(a.get("lease_sec") or 300),
+            wait_amm=bool(a.get("wait_amm", True)),
+        )
+    if name == "amm_load_llm":
+        body = {"model": str(a["model"]), "context": int(a.get("context") or 0) or None}
+        r = api_call("/api/llm/load", body, target=target)
+        return wait_op(r["op"], target=target) if a.get("wait", True) and isinstance(r, dict) and "op" in r else r
+    if name == "amm_switch_task":
+        body = {"task": str(a["task"]), "model": a.get("model") or None, "open_ui": False}
+        r = api_call("/api/task", body, target=target)
+        return wait_op(r["op"], target=target) if a.get("wait", True) and isinstance(r, dict) and "op" in r else r
+    if name == "amm_vram_release":
+        tenant = str(a["tenant"])
+        occ = api_call("/api/gpu/occupancy", target=target)
+        if tenant not in {t.get("name") for t in (occ.get("tenants") or []) if isinstance(t, dict)}:
+            raise ValueError("Unknown engine; inspect amm_gpu_occupancy.tenants")
+        q_tenant = urllib.parse.quote(tenant, safe="")
+        return {"target": target, **api_call(f"/api/vram/tenant/{q_tenant}/evict?idle_only=true", {}, target=target, timeout=120.0)}
+    if name == "amm_fleet_place":
+        body = {
+            "kind": str(a.get("kind") or "compute"),
+            "need_vram_mb": int(a.get("need_vram_mb") or 2048),
+            "strength": str(a.get("strength") or "any"),
+            "model": a.get("model"),
+            "prefer": str(a.get("prefer") or "auto"),
+            "allow_evict_idle": bool(a.get("allow_evict_idle", True)),
+            "reserve": bool(a.get("reserve", False)),
+            "requester": str(a.get("requester") or "mac-mcp"),
+            "ttl_sec": int(a.get("ttl_sec") or 1800),
+            "force_refresh": True,
+        }
+        return api_call("/api/fleet/place", body, target="hub", timeout=35.0)
+    if name == "amm_gpu_lease_release":
+        lid = urllib.parse.quote(str(a["lease_id"]), safe="")
+        return api_call(f"/api/gpu/lease/{lid}/release", {"outcome": str(a.get("outcome") or "done")}, target=target)
+    if name == "amm_inference_acquire":
+        body = {
+            "model": str(a["model"]),
+            "capability": str(a.get("capability") or "vision"),
+            "requester": str(a.get("requester") or "mac-mcp"),
+            "context": int(a.get("context") or 8192),
+            "ttl_sec": int(a.get("ttl_sec") or 900),
+            "on_contention": "cancel",
+            "workload": str(a.get("workload") or "interactive"),
+        }
+        r = api_call("/api/inference/lease", body, target=target)
+        if not a.get("wait", True):
+            return {**r, "target": target}
+        op = wait_op(r["op"], target=target)
+        if op.get("state") == "timeout":
+            return {**r, "target": target, "state": "loading", "wait_timed_out": True}
+        return _dispatch_mcp_tool("amm_inference_status", {"lease_id": r["lease"], "target": target})
+    if name == "amm_inference_status":
+        lid = urllib.parse.quote(str(a["lease_id"]), safe="")
+        hb = bool(a.get("heartbeat", False))
+        row = api_call(f"/api/inference/lease/{lid}" + ("/heartbeat" if hb else ""), {} if hb else None, target=target)
+        canon, origin = target_origin(target)
+        if isinstance(row, dict) and row.get("endpoint"):
+            row["endpoint"] = f"{origin}/v1"
+            row["agent_endpoint"] = f"{origin}/agent/v1"
+            row["request_headers"] = {"X-AMM-Require-Loaded": "1"}
+        return {**row, "target": canon}
+    if name == "amm_inference_release":
+        lid = urllib.parse.quote(str(a["lease_id"]), safe="")
+        return api_call(f"/api/inference/lease/{lid}", method="DELETE", target=target)
+    if name == "amm_quick_presets":
+        return api_call("/api/quick/presets", target=target)
+    if name == "amm_gpu_history":
+        limit = max(1, min(600, int(a.get("limit") or 60)))
+        return api_call(f"/api/gpu/history?limit={limit}", target=target)
+    if name == "amm_gen_status":
+        return api_call("/api/quick/gens", target=target)
+    if name == "amm_jobs":
+        return api_call("/api/jobs", target=target)
+    if name == "amm_studio_feed":
+        limit = max(1, min(100, int(a.get("limit") or 20)))
+        offset = max(0, int(a.get("offset") or 0))
+        return api_call(f"/api/studio/feed?limit={limit}&offset={offset}", target=target)
+    if name == "amm_bench_models":
+        return api_call("/api/bench/models", target=target, timeout=60.0)
+    if name == "amm_quick_generate":
+        body: dict[str, Any] = {
+            "preset": str(a.get("preset") or "z-image"),
+            "prompt": str(a["prompt"]),
+            "private": False,
+        }
+        for opt in ("aspect", "negative", "steps", "cfg"):
+            if a.get(opt) is not None:
+                body[opt] = a[opt]
+        return api_call("/api/quick/generate", body, target=target, timeout=60.0)
+    if name == "amm_translate":
+        body = {
+            "text": str(a["text"]),
+            "target_language": str(a.get("target_language") or "English"),
+            "refine": bool(a.get("refine", False)),
+            "force": bool(a.get("force", True)),
+            "workload": "interactive",
+        }
+        return api_call("/api/translate", body, target=target, timeout=180.0)
+    if name == "amm_game_mode":
+        if "enabled" not in a or a["enabled"] is None:
+            return {"target": target, **api_call("/api/gpu/game-mode", target=target)}
+        body = {
+            "enabled": bool(a["enabled"]),
+            "release_idle": bool(a.get("release_idle", True)),
+        }
+        if a.get("reason"):
+            body["reason"] = str(a["reason"])
+        return {"target": target, **api_call("/api/gpu/game-mode", body, target=target, timeout=60.0)}
+    if name == "amm_capabilities":
+        return {**openapi_catalog(target=target, search=str(a.get("search") or ""), detail=bool(a.get("detail", False))), "target": target}
+    if name == "amm_api_read":
+        return {
+            "target": target,
+            "result": openapi_invoke(
+                str(a["operation"]),
+                path_parameters=a.get("path_parameters"),
+                query=a.get("query"),
+                read_only=True,
+                target=target,
+            ),
+        }
+    if name == "amm_api_action":
+        return {
+            "target": target,
+            "result": openapi_invoke(
+                str(a["operation"]),
+                path_parameters=a.get("path_parameters"),
+                query=a.get("query"),
+                body=a.get("body"),
+                read_only=False,
+                target=target,
+            ),
+        }
+    raise ValueError(f"Unknown MCP tool: {name}")
+
+
+def _read_mcp_message(stream: Any) -> tuple[dict[str, Any] | None, bool]:
+    """Read one JSON-RPC message (supports both Content-Length framing and NDJSON)."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, False
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b"{"):
+            return json.loads(stripped.decode("utf-8")), False
+        # Header-framed message (Content-Length: N)
+        headers: dict[str, str] = {}
+        while stripped:
+            if b":" in stripped:
+                k, v = stripped.split(b":", 1)
+                headers[k.decode("ascii", errors="ignore").strip().lower()] = v.decode("ascii", errors="ignore").strip()
+            line = stream.readline()
+            if not line:
+                return None, True
+            stripped = line.strip()
+        length = int(headers.get("content-length") or 0)
+        if length <= 0:
+            continue
+        payload = stream.read(length)
+        if not payload:
+            return None, True
+        return json.loads(payload.decode("utf-8")), True
+
+
+def _write_mcp_message(stream: Any, msg: dict[str, Any], framed: bool) -> None:
+    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framed:
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        stream.write(header + raw)
+    else:
+        stream.write(raw + b"\n")
+    stream.flush()
+
+
+def run_mcp_server() -> int:
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    tools = _mcp_tool_defs()
+    while True:
+        try:
+            msg, framed = _read_mcp_message(stdin)
+        except Exception:
+            continue
+        if msg is None:
+            return 0
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # Notifications carry no id and expect no reply.
+        if msg_id is None:
+            continue
+
+        try:
+            if method == "initialize":
+                proto = params.get("protocolVersion") or "2024-11-05"
+                result: Any = {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "wamm", "version": VERSION},
+                    "instructions": (
+                        "Remote AMM GPU fleet control from this machine via forward-only SSH tunnels. "
+                        "Call amm_fleet_status first to see venge (hub 4090), sd (3090), and alienware (3080, wakeable). "
+                        "Use amm_wake_peer('alienware') when a sleeping GPU is needed."
+                    ),
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": tools}
+            elif method == "tools/call":
+                tname = str(params.get("name") or "")
+                targs = params.get("arguments") or {}
+                t0 = time.monotonic()
+                try:
+                    data = _dispatch_mcp_tool(tname, targs)
+                    _log_mcp_usage(tname, True, int((time.monotonic() - t0) * 1000))
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                        "isError": False,
+                    }
+                except Exception as exc:
+                    _log_mcp_usage(tname, False, int((time.monotonic() - t0) * 1000), type(exc).__name__)
+                    result = {
+                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "isError": True,
+                    }
+            else:
+                _write_mcp_message(
+                    stdout,
+                    {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+                    framed,
+                )
+                continue
+            _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": msg_id, "result": result}, framed)
+        except Exception as exc:
+            _write_mcp_message(
+                stdout,
+                {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}},
+                framed,
+            )
+
+
+# ---------------------------------------------------------------------------
+# CLI subcommands
+# ---------------------------------------------------------------------------
+
+def _fmt_gb(mb: float | None) -> str:
+    if not mb:
+        return "0.0 GB"
+    return f"{mb / 1024.0:.1f} GB"
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    hub = args.hub
+    raw_peers = [p.strip() for p in (args.peers or "").split(",") if p.strip()]
+    mesh = load_mesh()
+    mesh_members = mesh.get("members") if isinstance(mesh.get("members"), dict) else {}
+
+    plan: list[tuple[str, int, str, bool]] = []
+    used_ports: set[int] = set()
+    next_port = 18765
+
+    def _alloc_port(name: str, is_hub: bool) -> int:
+        nonlocal next_port
+        if is_hub:
+            p = int(args.hub_port)
+            used_ports.add(p)
+            return p
+        p = DEFAULT_PEER_PORTS.get(name, next_port)
+        while p in used_ports or p == int(args.hub_port):
+            p += 1
+        used_ports.add(p)
+        next_port = max(next_port, p + 1)
+        return p
+
+    plan.append((hub, _alloc_port(hub, True), "hub", False))
+    for p in raw_peers:
+        if p == hub:
+            continue
+        wakeable = bool((mesh_members.get(p) or {}).get("wake")) or p == "alienware"
+        plan.append((p, _alloc_port(p, False), "peer", wakeable))
+
+    results = []
+    any_failed = False
+    for host, port, role, wakeable in plan:
+        try:
+            res = provision_peer(
+                host,
+                local_port=port,
+                role=role,
+                wakeable=wakeable,
+                skip_offline=(role != "hub" and args.skip_offline),
+                wake_first=bool(args.wake and wakeable),
+            )
+            results.append(res)
+            if not res.get("provisioned") and not res.get("skipped_offline"):
+                any_failed = True
+        except Exception as exc:
+            any_failed = True
+            results.append({"host": host, "provisioned": False, "error": str(exc)})
+
+    save_client_config({
+        "version": 1,
+        "mode": "client",
+        "hub": hub,
+        "hub_origin": f"http://127.0.0.1:{int(args.hub_port)}",
+        "peers": [h for h, _, _, _ in plan],
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+
+    if args.json:
+        print(json.dumps({"hub": hub, "results": results}, indent=2))
+    else:
+        for r in results:
+            if r.get("provisioned"):
+                gpu_name = (r.get("gpu") or {}).get("name") or "AMM"
+                st = "online" if r.get("online") else "tunnel ready (AMM starting/offline)"
+                print(f"  [ok] {r['host']:10s} ({r['role']}) -> 127.0.0.1:{r['local_port']}  [{st}: {gpu_name}]")
+            elif r.get("skipped_offline"):
+                print(f"  [skip] {r['host']:10s} offline ({r.get('error')}) — run `wamm setup --wake` when awake")
+            else:
+                print(f"  [ERR] {r['host']:10s}: {r.get('error')}", file=sys.stderr)
+        print(f"\nOpenAI Fleet endpoint: http://127.0.0.1:{int(args.hub_port)}/fleet/v1")
+        print(f"Agent 65K endpoint:    http://127.0.0.1:{int(args.hub_port)}/fleet/agent/v1")
+        print("Next: run `wagent sync --local` so Claude Code / Codex / Gemini pick up `amm` MCP.")
+    return 1 if any_failed else 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    snap = fleet_snapshot(force=args.force)
+    if args.json:
+        print(json.dumps(snap, indent=2))
+        return 0
+    print(f"AMM Fleet ({snap['client_host']} -> hub: {snap['hub']})")
+    print(f"  Fleet Chat:  {snap['endpoints']['fleet_chat']}")
+    print(f"  Fleet Agent: {snap['endpoints']['fleet_agent']}")
+    print()
+    for n in snap["nodes"]:
+        role = "HUB" if n.get("role") == "hub" else "PEER"
+        st = n.get("state") or ("online" if n.get("online") else "offline")
+        gpu = n.get("gpu") or {}
+        gname = gpu.get("name") or "-"
+        if n.get("online"):
+            vram = f"{_fmt_gb(n.get('used_mb'))}/{_fmt_gb(n.get('total_mb'))} free {_fmt_gb(n.get('free_mb'))}"
+            temp = f"{gpu.get('temperature_c')}C" if gpu.get("temperature_c") is not None else "-"
+            models = ", ".join(n.get("loaded_models") or []) or "(empty)"
+            lat = f"{n.get('latency_ms')}ms" if n.get("latency_ms") is not None else "-"
+            gm = " [GAME MODE]" if isinstance(n.get("game_mode"), dict) and n["game_mode"].get("active") else ""
+            print(f"  {n['name']:10s} [{role:4s}] ONLINE  {n['endpoint']:22s} {lat:>7s}  {gname} | {vram} | {temp}{gm}")
+            print(f"             models: {models}")
+        else:
+            extra = f" (wake via `{n['wake_relay']}`: `wamm wake {n['name']}`)" if n.get("wakeable") else ""
+            print(f"  {n['name']:10s} [{role:4s}] {st.upper():18s} {n.get('endpoint',''):22s}{extra}")
+    return 0
+
+
+def cmd_tunnels(args: argparse.Namespace) -> int:
+    cfgs = list_peer_configs()
+    if args.host:
+        cfgs = [c for c in cfgs if c["name"] == args.host]
+        if not cfgs:
+            print(f"wamm: no configured tunnel named '{args.host}'", file=sys.stderr)
+            return 1
+    if not cfgs:
+        print("No AMM peer tunnels configured. Run `wamm setup` first.")
+        return 0
+
+    action = args.action
+    if action == "status":
+        rows = []
+        for c in cfgs:
+            p = probe_node(c, timeout=2.5)
+            rows.append({
+                "name": c["name"], "role": c["role"], "local_port": c["local_port"],
+                "unit": c["unit"], "unit_state": p["unit_state"], "online": p["online"],
+                "latency_ms": p["latency_ms"], "error": p["error"],
+            })
+        if args.json:
+            print(json.dumps({"tunnels": rows}, indent=2))
+        else:
+            for r in rows:
+                st = f"online ({r['latency_ms']}ms)" if r["online"] else f"offline ({r['error'] or 'unreachable'})"
+                print(f"  {r['name']:10s} [{r['role']:4s}] 127.0.0.1:{r['local_port']:<5d} unit={r['unit_state']:10s} {st}")
+        return 0
+
+    if action in ("start", "restart"):
+        for c in cfgs:
+            start_tunnel_service(c)
+            print(f"restarted tunnel: {c['name']} (127.0.0.1:{c['local_port']})")
+        return 0
+
+    if action == "stop":
+        for c in cfgs:
+            stop_tunnel_service(c["name"], remove_unit=False)
+            print(f"stopped tunnel: {c['name']}")
+        return 0
+
+    if action == "check":
+        ok_all = True
+        results = []
+        for c in cfgs:
+            res = check_peer_security(c)
+            results.append(res)
+            if not res.get("ok"):
+                ok_all = False
+        if args.json:
+            print(json.dumps({"checks": results}, indent=2))
+        else:
+            for r in results:
+                if r.get("ok"):
+                    print(f"  [ok] {r['host']}: command refused, other ports refused, reverse forward refused")
+                else:
+                    print(f"  [FAIL] {r['host']}: {r.get('error')}", file=sys.stderr)
+        return 0 if ok_all else 1
+    return 2
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    res = wake_peer(
+        args.host,
+        full_speed=args.full_speed,
+        lease_sec=args.lease,
+        timeout=args.timeout,
+        wait_amm=not args.no_wait_amm,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res["wagent_output"]:
+            print(res["wagent_output"])
+        if res["wagent_error"]:
+            print(res["wagent_error"], file=sys.stderr)
+        if res.get("amm_online"):
+            gpu = (res.get("gpu") or {}).get("name") or "GPU"
+            print(f"AMM online on {args.host}: {gpu} ({res.get('endpoint')})")
+        elif res["wagent_rc"] == 0 and not args.no_wait_amm:
+            print(f"{args.host} woke up, but AMM did not answer within 30s.", file=sys.stderr)
+    return 0 if res["wagent_rc"] == 0 else res["wagent_rc"]
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    if args.target == "fleet":
+        mx = api_call("/api/fleet/models/matrix", target="hub", timeout=10.0)
+        if args.json:
+            print(json.dumps(mx, indent=2))
+            return 0
+        for row in mx.get("models") or []:
+            nodes_desc = []
+            for n, info in sorted((row.get("nodes") or {}).items()):
+                tag = "*" if info.get("loaded") else ""
+                nodes_desc.append(f"{n}{tag}")
+            print(f"  {row['model']:62s}  [{', '.join(nodes_desc)}]")
+        return 0
+    rows = api_call("/api/models?" + urllib.parse.urlencode({"kind": args.kind}), target=args.target)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        mark = "*" if r.get("loaded") else " "
+        key = r.get("modelKey") or r.get("name") or r.get("filename") or "?"
+        params = r.get("paramsString") or ""
+        quant = r.get("quantization") or ""
+        print(f" {mark} {key:60s} {params:8s} {quant}")
+    return 0
+
+
+def cmd_load(args: argparse.Namespace) -> int:
+    body = {"model": args.model, "context": args.context or None}
+    r = api_call("/api/llm/load", body, target=args.target)
+    if not args.no_wait and isinstance(r, dict) and "op" in r:
+        r = wait_op(r["op"], target=args.target)
+    print(json.dumps(r, indent=2))
+    return 0 if (not isinstance(r, dict) or r.get("state") != "failed") else 1
+
+
+def cmd_unload(args: argparse.Namespace) -> int:
+    if args.all:
+        r = api_call("/api/free", {}, target=args.target)
+        if isinstance(r, dict) and "op" in r:
+            r = wait_op(r["op"], target=args.target)
+        print(json.dumps(r, indent=2))
+        return 0
+    tenant = args.tenant or "llm"
+    qt = urllib.parse.quote(tenant, safe="")
+    r = api_call(f"/api/vram/tenant/{qt}/evict?idle_only=true", {}, target=args.target, timeout=120.0)
+    print(json.dumps(r, indent=2))
+    return 0
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        prompt = sys.stdin.read().strip()
+    if not prompt:
+        print("wamm chat: prompt required", file=sys.stderr)
+        return 2
+
+    if args.target == "fleet":
+        _, origin = target_origin("hub")
+        prefix = "/fleet/agent/v1" if args.agent else "/fleet/v1"
+    else:
+        _, origin = target_origin(args.target)
+        prefix = "/agent/v1" if args.agent else "/v1"
+
+    model = args.model
+    if not model:
+        # Prefer an already-loaded model on the fleet/target to avoid cold loads.
+        snap = fleet_snapshot()
+        for n in snap["nodes"]:
+            if args.target in ("fleet", n["name"]) and n.get("online") and n.get("loaded_models"):
+                model = n["loaded_models"][0]
+                break
+        if not model:
+            mlist = http_json(f"{origin}{prefix}/models", timeout=8.0)
+            data = (mlist or {}).get("data") or []
+            if not data:
+                print("wamm chat: no models available on target", file=sys.stderr)
+                return 1
+            model = data[0]["id"]
+
+    messages = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+    messages.append({"role": "user", "content": prompt})
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": not args.no_stream,
+    }
+    if args.max_tokens:
+        body["max_tokens"] = int(args.max_tokens)
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if args.prefer_peer:
+        headers["X-AMM-Prefer-Peer"] = args.prefer_peer
+
+    url = f"{origin}{prefix}/chat/completions"
+    t0 = time.monotonic()
+    if args.no_stream:
+        _, rhdrs, raw = http_request(url, method="POST", body=body, headers=headers, timeout=600.0)
+        res = json.loads(raw.decode("utf-8"))
+        text = (((res.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        print(text)
+        served = rhdrs.get("x-amm-served-by", args.target)
+        print(f"\n[model={model} served_by={served} elapsed={time.monotonic()-t0:.1f}s]", file=sys.stderr)
+        return 0
+
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    tokens = 0
+    served = args.target
+    with _opener().open(req, timeout=600.0) as resp:
+        served = resp.headers.get("X-AMM-Served-By") or served
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk_str = line[5:].strip()
+            if chunk_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(chunk_str)
+            except Exception:
+                continue
+            delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+            piece = delta.get("content") or ""
+            if piece:
+                sys.stdout.write(piece)
+                sys.stdout.flush()
+                tokens += 1
+    elapsed = max(0.01, time.monotonic() - t0)
+    sys.stdout.write("\n")
+    print(f"[model={model} served_by={served} chunks={tokens} elapsed={elapsed:.1f}s]", file=sys.stderr)
+    return 0
+
+
+def cmd_place(args: argparse.Namespace) -> int:
+    if args.wake_if_needed:
+        snap = fleet_snapshot(force=True)
+        any_clear = any(n.get("online") and n.get("clear") for n in snap["nodes"])
+        if not any_clear:
+            for n in snap["nodes"]:
+                if not n.get("online") and n.get("wakeable"):
+                    wake_peer(n["name"], full_speed=args.full_speed, wait_amm=True)
+                    break
+    body = {
+        "kind": args.kind,
+        "need_vram_mb": int(args.vram),
+        "strength": args.strength,
+        "model": args.model,
+        "prefer": args.prefer,
+        "only_target": args.only_target,
+        "reserve": False,
+        "force_refresh": True,
+    }
+    res = api_call("/api/fleet/place", body, target="hub", timeout=30.0)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Acquire a governor-backed AMM GPU lease on the chosen GPU box, run remote command via SSH, release cleanly."""
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("wamm run: remote command required after --", file=sys.stderr)
+        return 2
+
+    chosen_host = args.target
+    if args.wake and chosen_host not in ("auto", "default", "hub"):
+        cfgs = {c["name"]: c for c in list_peer_configs()}
+        if chosen_host in cfgs and not probe_node(cfgs[chosen_host], timeout=2.0).get("online"):
+            wake_peer(chosen_host, full_speed=args.full_speed, wait_amm=True)
+
+    req_id = f"wamm-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    if chosen_host == "auto":
+        place = api_call(
+            "/api/fleet/place",
+            {
+                "kind": "compute",
+                "need_vram_mb": int(args.vram),
+                "strength": args.strength,
+                "prefer": args.prefer,
+                "reserve": True,
+                "requester": args.requester,
+                "ttl_sec": int(args.ttl),
+                "workload": args.workload,
+                "allow_evict_idle": not args.no_evict_idle,
+                "require_token": True,
+                "request_id": req_id,
+                "force_refresh": True,
+            },
+            target="hub",
+            timeout=35.0,
+        )
+        if not place.get("ok") or not place.get("lease"):
+            print(json.dumps(place, indent=2), file=sys.stderr)
+            return 75
+        raw_target = str(place["chosen"]["target"])
+        chosen_host = default_hub_name() if raw_target == "local" else raw_target
+        lease = place["lease"]
+    else:
+        canon, _ = target_origin(chosen_host)
+        chosen_host = canon
+        lease = api_call(
+            "/api/gpu/lease",
+            {
+                "requester": args.requester,
+                "need_mb": int(args.vram),
+                "ttl_sec": int(args.ttl),
+                "workload": args.workload,
+                "allow_evict_idle": not args.no_evict_idle,
+                "request_id": req_id,
+                "require_token": True,
+            },
+            target=chosen_host,
+            timeout=35.0,
+        )
+
+    lease_id = str(lease["id"])
+    token = lease.get("holder_token")
+    token_hdrs = {"X-AMM-Lease-Token": token} if token else {}
+    stop_ev = threading.Event()
+    fenced = threading.Event()
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _beat() -> None:
+        interval = max(15, min(60, int(args.ttl) // 3))
+        while not stop_ev.wait(interval):
+            try:
+                api_call(
+                    f"/api/gpu/lease/{urllib.parse.quote(lease_id, safe='')}/heartbeat",
+                    {"ttl_sec": int(args.ttl)},
+                    target=chosen_host,
+                    headers=token_hdrs,
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                if any(code in str(exc) for code in ("HTTP 403", "HTTP 404", "HTTP 423")):
+                    print(f"wamm run: lease {lease_id} on {chosen_host} fenced ({exc})", file=sys.stderr)
+                    fenced.set()
+                    if proc and proc.poll() is None:
+                        proc.terminate()
+                    return
+
+    remote_cmd_str = " ".join(shlex.quote(c) for c in cmd)
+    inner_sh = (
+        f"cd {shlex.quote(args.workdir)} && exec env AMM_LEASE_ID={shlex.quote(lease_id)} "
+        f"AMM_LEASE_TARGET=local {remote_cmd_str}"
+        if args.workdir
+        else f"exec env AMM_LEASE_ID={shlex.quote(lease_id)} AMM_LEASE_TARGET=local {remote_cmd_str}"
+    )
+    remote_shell = f"sh -lc {shlex.quote(inner_sh)}"
+
+    print(f"[wamm run] host={chosen_host} lease={lease_id} vram={args.vram}MiB", file=sys.stderr)
+    rc = 1
+    try:
+        hb = threading.Thread(target=_beat, daemon=True)
+        hb.start()
+        proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", chosen_host, remote_shell])
+        rc = proc.wait()
+        return 75 if fenced.is_set() else rc
+    finally:
+        stop_ev.set()
+        outcome = "done" if (rc == 0 and not fenced.is_set()) else ("cancelled" if fenced.is_set() else "failed")
+        try:
+            api_call(
+                f"/api/gpu/lease/{urllib.parse.quote(lease_id, safe='')}/release",
+                {"outcome": outcome},
+                target=chosen_host,
+                headers=token_hdrs,
+                timeout=8.0,
+            )
+        except Exception:
+            pass
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        print("wamm generate: prompt required", file=sys.stderr)
+        return 2
+    body: dict[str, Any] = {"preset": args.preset, "prompt": prompt, "private": False}
+    if args.aspect:
+        body["aspect"] = args.aspect
+    if args.negative:
+        body["negative"] = args.negative
+    if args.steps:
+        body["steps"] = int(args.steps)
+    if args.cfg is not None:
+        body["cfg"] = float(args.cfg)
+    res = api_call("/api/quick/generate", body, target=args.target, timeout=60.0)
+    gid = res.get("gid") if isinstance(res, dict) else None
+    if args.no_wait or not gid:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"generating on {args.target} (gid={gid}, preset={args.preset})...", file=sys.stderr)
+    deadline = time.monotonic() + float(args.timeout)
+    final = None
+    while time.monotonic() < deadline:
+        gens = api_call("/api/quick/gens", target=args.target, timeout=15.0)
+        match = next((g for g in (gens or []) if isinstance(g, dict) and g.get("gid") == gid), None)
+        if match and match.get("state") in ("done", "failed", "stopped"):
+            final = match
+            break
+        time.sleep(2.0)
+    if not final or final.get("state") != "done":
+        print(json.dumps(final or {"state": "timeout", "gid": gid}, indent=2), file=sys.stderr)
+        return 1
+    outputs = final.get("outputs") or []
+    _, origin = target_origin(args.target)
+    saved = []
+    out_dir = Path(args.out).parent if args.out else (HOME / "Pictures" / "AMM Studio")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for idx, item in enumerate(outputs):
+        fname = item.get("filename")
+        sub = item.get("subfolder") or ""
+        if not fname:
+            continue
+        q = urllib.parse.urlencode({"filename": fname, "subfolder": sub})
+        _, _, data = http_request(f"{origin}/api/studio/view?{q}", timeout=60.0, max_bytes=128 * 1024 * 1024)
+        dest = Path(args.out) if (args.out and idx == 0) else (out_dir / fname)
+        dest.write_bytes(data)
+        saved.append(str(dest))
+    print(json.dumps({"gid": gid, "state": "done", "saved": saved}, indent=2))
+    return 0
+
+
+def cmd_tts(args: argparse.Namespace) -> int:
+    text = " ".join(args.text).strip()
+    if not text:
+        text = sys.stdin.read().strip()
+    if not text:
+        print("wamm tts: text required", file=sys.stderr)
+        return 2
+    _, origin = target_origin(args.target)
+    body: dict[str, Any] = {"text": text}
+    if args.voice:
+        body["speaker"] = args.voice
+        body["voice"] = args.voice
+    if args.language:
+        body["language"] = args.language
+    _, hdrs, pcm = http_request(f"{origin}/api/audio/tts", method="POST", body=body, timeout=180.0, max_bytes=64 * 1024 * 1024)
+    rate = int(hdrs.get("x-amm-tts-rate") or 24000)
+    wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=rate)
+    out_path = Path(args.out) if args.out else Path(tempfile.mktemp(prefix="amm-tts-", suffix=".wav"))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(wav_bytes)
+    print(f"saved {len(wav_bytes)} bytes ({rate} Hz WAV) -> {out_path}", file=sys.stderr)
+    if args.play:
+        player = shutil.which("afplay") if IS_MACOS else (shutil.which("paplay") or shutil.which("aplay"))
+        if player:
+            subprocess.run([player, str(out_path)])
+    return 0
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    src = Path(args.file)
+    if not src.is_file():
+        print(f"wamm transcribe: file not found: {src}", file=sys.stderr)
+        return 2
+    b64 = base64.b64encode(src.read_bytes()).decode("ascii")
+    body: dict[str, Any] = {
+        "audio_b64": b64,
+        "filename": src.name,
+        "isolate": bool(args.isolate),
+    }
+    if args.language:
+        body["language"] = args.language
+    res = api_call("/api/audio/transcribe", body, target=args.target, timeout=300.0)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print((res or {}).get("text", "").strip())
+    return 0
+
+
+def cmd_translate(args: argparse.Namespace) -> int:
+    text = " ".join(args.text).strip() or sys.stdin.read().strip()
+    if not text:
+        print("wamm translate: text required", file=sys.stderr)
+        return 2
+    res = api_call(
+        "/api/translate",
+        {
+            "text": text,
+            "target_language": args.to,
+            "refine": bool(args.refine),
+            "force": True,
+            "workload": "interactive",
+        },
+        target=args.target,
+        timeout=180.0,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print((res or {}).get("translation") or (res or {}).get("text") or json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_game_mode(args: argparse.Namespace) -> int:
+    if args.action == "status":
+        res = api_call("/api/gpu/game-mode", target=args.target)
+    else:
+        body: dict[str, Any] = {"enabled": args.action == "on", "release_idle": not args.keep_idle}
+        if args.reason:
+            body["reason"] = args.reason
+        res = api_call("/api/gpu/game-mode", body, target=args.target, timeout=60.0)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_endpoints(args: argparse.Namespace) -> int:
+    snap = fleet_snapshot()
+    if args.json:
+        print(json.dumps(snap["endpoints"], indent=2))
+        return 0
+    ep = snap["endpoints"]
+    print(f"Fleet OpenAI (auto overflow venge/sd/alienware): {ep['fleet_chat']}")
+    print(f"Fleet Agent 65K (coding harnesses):              {ep['fleet_agent']}")
+    print(f"Hub direct ({snap['hub']}):                              {ep['hub_chat']}")
+    for n in snap["nodes"]:
+        if n.get("direct_tunnel"):
+            print(f"Direct {n['name']:10s} ({n.get('state'):17s}):           {n['chat_endpoint']}  |  {n['agent_endpoint']}")
+    return 0
+
+
+def cmd_occupancy(args: argparse.Namespace) -> int:
+    res = api_call("/api/gpu/occupancy", target=args.target)
+    print(json.dumps({"target": args.target, **res}, indent=2))
+    return 0
+
+
+def cmd_presets(args: argparse.Namespace) -> int:
+    res = api_call("/api/quick/presets", target=args.target)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_ptc(args: argparse.Namespace) -> int:
+    """Run a sandboxed Programmatic Tool Calling script via `wptc run` with AMM fleet access."""
+    wptc_bin = shutil.which("wptc") or str(HOME / ".local/bin/wptc")
+    if not Path(wptc_bin).exists():
+        print("wamm ptc: wptc not found; run `wagent sync --local`", file=sys.stderr)
+        return 1
+    cmd = [wptc_bin, "run"]
+    if args.code:
+        cmd.extend(["-c", args.code])
+    if args.file:
+        cmd.extend(["-f", args.file])
+    if args.timeout:
+        cmd.extend(["--timeout", str(int(args.timeout))])
+    return int(subprocess.run(cmd).returncode)
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report: dict[str, Any] = {
+        "platform": platform.system(),
+        "mesh_present": MESH_JSON_PATH.is_file(),
+        "client_config": load_client_config() or None,
+        "wagent_present": bool(shutil.which("wagent") or (HOME / ".local/bin/wagent").exists()),
+        "tunnels": [],
+        "swift_app_installed": (HOME / "Applications/AMM Client.app").exists() or Path("/Applications/AMM Client.app").exists(),
+    }
+    snap = fleet_snapshot(force=True)
+    for n in snap["nodes"]:
+        report["tunnels"].append({
+            "name": n["name"],
+            "role": n.get("role"),
+            "endpoint": n.get("endpoint"),
+            "unit_state": n.get("unit_state"),
+            "online": n.get("online"),
+            "state": n.get("state"),
+            "wakeable": n.get("wakeable"),
+            "gpu": (n.get("gpu") or {}).get("name"),
+        })
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Platform:     {report['platform']}")
+        print(f"Weft mesh:    {'ok' if report['mesh_present'] else 'MISSING (~/.config/agents/mesh.json)'}")
+        print(f"wagent:       {'ok' if report['wagent_present'] else 'MISSING'}")
+        print(f"SwiftUI App:  {'installed' if report['swift_app_installed'] else 'not built yet (run amm/mac/build-app.sh)'}")
+        print("Tunnels:")
+        for t in report["tunnels"]:
+            print(f"  - {t['name']:10s} [{t['role']}] {t['endpoint']} unit={t['unit_state']} state={t['state']} gpu={t['gpu'] or '-'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wamm",
+        description="Portable AMM Network client, forward-only SSH tunnel manager, and stdio MCP server.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("setup", help="Provision forward-only tunnels to AMM hub (venge) and GPU peers (sd, alienware)")
+    ps.add_argument("--hub", default="venge", help="Primary AMM hub SSH alias (default: venge)")
+    ps.add_argument("--hub-port", type=int, default=DEFAULT_HUB_PORT, help="Local port for hub (default: 8765)")
+    ps.add_argument("--peers", default="sd,alienware", help="Comma-separated direct peer aliases (default: sd,alienware)")
+    ps.add_argument("--skip-offline", action="store_true", default=True, help="Skip sleeping/offline peers instead of failing")
+    ps.add_argument("--strict", dest="skip_offline", action="store_false", help="Fail if any peer is offline")
+    ps.add_argument("--wake", action="store_true", help="Wake sleeping wakeable peers (e.g. alienware) before provisioning")
+    ps.add_argument("--json", action="store_true")
+
+    pst = sub.add_parser("status", help="Show live AMM GPU fleet status across hub and peers")
+    pst.add_argument("--force", action="store_true")
+    pst.add_argument("--json", action="store_true")
+
+    pt = sub.add_parser("tunnels", help="Inspect, restart, stop, or security-check forward-only SSH tunnels")
+    pt.add_argument("action", nargs="?", default="status", choices=["status", "start", "restart", "stop", "check"])
+    pt.add_argument("host", nargs="?")
+    pt.add_argument("--json", action="store_true")
+
+    pw = sub.add_parser("wake", help="Wake a sleeping WoWLAN GPU peer (e.g. alienware) and wait for AMM")
+    pw.add_argument("host", nargs="?", default="alienware")
+    pw.add_argument("--full-speed", action="store_true")
+    pw.add_argument("--lease", type=int, default=300)
+    pw.add_argument("--timeout", type=int, default=90)
+    pw.add_argument("--no-wait-amm", action="store_true")
+    pw.add_argument("--json", action="store_true")
+
+    pm = sub.add_parser("models", help="List installed/loaded models on target or across fleet")
+    pm.add_argument("--target", default="fleet", help="fleet | venge | sd | alienware | default")
+    pm.add_argument("--kind", default="llm", choices=["llm", "image", "checkpoint"])
+    pm.add_argument("--json", action="store_true")
+
+    pl = sub.add_parser("load", help="Load an LLM on a GPU node")
+    pl.add_argument("model")
+    pl.add_argument("--target", default="default")
+    pl.add_argument("--context", type=int, default=0)
+    pl.add_argument("--no-wait", action="store_true")
+
+    pu = sub.add_parser("unload", help="Guarded idle VRAM release (or --all for owner /api/free)")
+    pu.add_argument("--target", default="default")
+    pu.add_argument("--tenant", default="llm")
+    pu.add_argument("--all", action="store_true")
+
+    pc = sub.add_parser("chat", help="Stream a prompt through AMM fleet or a specific GPU")
+    pc.add_argument("prompt", nargs="*")
+    pc.add_argument("--model", default="")
+    pc.add_argument("--target", default="fleet", help="fleet (default) | venge | sd | alienware")
+    pc.add_argument("--prefer-peer", default="")
+    pc.add_argument("--agent", action="store_true", help="Use /agent/v1 65K context endpoint")
+    pc.add_argument("--system", default="")
+    pc.add_argument("--max-tokens", type=int, default=0)
+    pc.add_argument("--no-stream", action="store_true")
+
+    ppl = sub.add_parser("place", help="Query AMM fleet GPU placement")
+    ppl.add_argument("--kind", default="compute", choices=["compute", "llm", "video"])
+    ppl.add_argument("--vram", type=int, default=2048)
+    ppl.add_argument("--strength", default="any", choices=["any", "high", "compact"])
+    ppl.add_argument("--model", default=None)
+    ppl.add_argument("--prefer", default="auto")
+    ppl.add_argument("--only-target", default=None)
+    ppl.add_argument("--wake-if-needed", action="store_true")
+    ppl.add_argument("--full-speed", action="store_true")
+
+    pr = sub.add_parser("run", help="Lease a fleet GPU and execute a command remotely over SSH")
+    pr.add_argument("--target", default="auto", help="auto | venge | sd | alienware")
+    pr.add_argument("--vram", type=int, default=2048)
+    pr.add_argument("--strength", default="any", choices=["any", "high", "compact"])
+    pr.add_argument("--prefer", default="auto")
+    pr.add_argument("--workload", default="interactive", choices=["interactive", "maintenance"])
+    pr.add_argument("--ttl", type=int, default=1800)
+    pr.add_argument("--requester", default="wamm-run")
+    pr.add_argument("--workdir", default="")
+    pr.add_argument("--wake", action="store_true")
+    pr.add_argument("--full-speed", action="store_true")
+    pr.add_argument("--no-evict-idle", action="store_true")
+    pr.add_argument("command", nargs=argparse.REMAINDER)
+
+    pg = sub.add_parser("generate", help="Generate image/video via AMM Quick Studio and download output")
+    pg.add_argument("prompt", nargs="*")
+    pg.add_argument("--preset", default="z-image")
+    pg.add_argument("--aspect", default=None)
+    pg.add_argument("--negative", default=None)
+    pg.add_argument("--steps", type=int, default=None)
+    pg.add_argument("--cfg", type=float, default=None)
+    pg.add_argument("--target", default="default")
+    pg.add_argument("--out", default="")
+    pg.add_argument("--timeout", type=int, default=600)
+    pg.add_argument("--no-wait", action="store_true")
+
+    ptts = sub.add_parser("tts", help="Synthesize speech via AMM Qwen3-TTS and save/play WAV")
+    ptts.add_argument("text", nargs="*")
+    ptts.add_argument("--voice", default="")
+    ptts.add_argument("--language", default="")
+    ptts.add_argument("--target", default="default")
+    ptts.add_argument("--out", default="")
+    ptts.add_argument("--play", action="store_true")
+
+    ptr = sub.add_parser("transcribe", help="Transcribe a local audio file via AMM Whisper")
+    ptr.add_argument("file")
+    ptr.add_argument("--language", default="")
+    ptr.add_argument("--isolate", action="store_true")
+    ptr.add_argument("--target", default="default")
+    ptr.add_argument("--json", action="store_true")
+
+    ptl = sub.add_parser("translate", help="Translate text via AMM Hy-MT2")
+    ptl.add_argument("text", nargs="*")
+    ptl.add_argument("--to", default="English")
+    ptl.add_argument("--refine", action="store_true")
+    ptl.add_argument("--target", default="default")
+    ptl.add_argument("--json", action="store_true")
+
+    pgm = sub.add_parser("game-mode", help="Inspect or toggle Game Mode on a GPU box")
+    pgm.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"])
+    pgm.add_argument("--target", default="default")
+    pgm.add_argument("--reason", default=None)
+    pgm.add_argument("--keep-idle", action="store_true")
+
+    pe = sub.add_parser("endpoints", help="Print local OpenAI/Agent/Fleet URLs for Mac apps")
+    pe.add_argument("--json", action="store_true")
+
+    po = sub.add_parser("occupancy", help="Print GPU VRAM occupancy & tenants JSON for target")
+    po.add_argument("--target", default="default")
+
+    ppres = sub.add_parser("presets", help="Print Quick Studio presets JSON for target")
+    ppres.add_argument("--target", default="default")
+
+    pptc = sub.add_parser("ptc", help="Run a sandboxed Programmatic Tool Calling (wptc) script over the AMM fleet")
+    pptc.add_argument("-c", "--code", default="")
+    pptc.add_argument("-f", "--file", default="")
+    pptc.add_argument("--timeout", type=int, default=30)
+
+    pd = sub.add_parser("doctor", help="Diagnose Mac/client AMM connectivity, tunnels, and fabric wiring")
+    pd.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Run stdio MCP server (same as invoking `wamm-mcp`)")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    invoked = Path(sys.argv[0]).name
+    if invoked == "wamm-mcp":
+        return run_mcp_server()
+    args = build_parser().parse_args(argv)
+    if args.cmd == "mcp":
+        return run_mcp_server()
+    dispatch = {
+        "setup": cmd_setup,
+        "status": cmd_status,
+        "tunnels": cmd_tunnels,
+        "wake": cmd_wake,
+        "models": cmd_models,
+        "load": cmd_load,
+        "unload": cmd_unload,
+        "chat": cmd_chat,
+        "place": cmd_place,
+        "run": cmd_run,
+        "generate": cmd_generate,
+        "tts": cmd_tts,
+        "transcribe": cmd_transcribe,
+        "translate": cmd_translate,
+        "game-mode": cmd_game_mode,
+        "endpoints": cmd_endpoints,
+        "occupancy": cmd_occupancy,
+        "presets": cmd_presets,
+        "ptc": cmd_ptc,
+        "doctor": cmd_doctor,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

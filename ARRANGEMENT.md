@@ -106,6 +106,9 @@ tools/            symlinked into ~/.local/bin by agentsync
                   (bwrap on Linux / sandbox-exec on macOS read-only broker over each CLI's
                   stdio and Streamable HTTP MCP servers; wired by scripts/ptc-mcp alongside
                   scripts/unattached-mcp)
+  wamm, wamm-mcp  portable AMM Network client, forward-only SSH tunnel manager (launchd on
+                  macOS, systemd on Linux), wake integration, and stdio MCP server (wired
+                  on AMM client machines by scripts/amm-mcp)
   updateall       update every package manager present (apt/dnf/pacman/paru/yay/
                   snap/flatpak/npm/pipx/uv/brew/mas/fwupd/macOS softwareupdate);
                   only firmware, release, and macOS system updates ask

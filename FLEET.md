@@ -48,8 +48,9 @@ principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)
 cli-targets.json              every CLI's paths and optional instructions_source, as DATA
-tools/                        wsecret, wtask, wmachine, wfleet, wptc (wptc-mcp), updateall, hw-recorder, core-verify
+tools/                        wsecret, wtask, wmachine, wfleet, wptc (wptc-mcp), wamm (wamm-mcp), updateall, hw-recorder, core-verify
 scripts/agentsync             the convergence command
+scripts/amm-mcp               wires wamm-mcp into each detected CLI's MCP config on AMM client machines (`~/.config/amm/client.json`)
 scripts/ptc-mcp               wires wptc-mcp into each detected CLI's MCP config (enabled by default)
 scripts/unattached-mcp        wires https://www.unattached.me/api/mcp.php into each detected CLI's MCP config
 scripts/install-cursor-rule.sh   Cursor's per-project wiring (agentsync runs it)
@@ -254,6 +255,8 @@ Symlinked into `~/.local/bin` by `agentsync`.
 | `wmachine` | **owner host** | enrol / check / discover machines |
 | `wfleet` | owner host, or any mesh member | `wfleet status` — who is converged; `wfleet sync` — converge everyone. A leaf reads the member list from `~/.config/agents/mesh.json` |
 | `updateall` | any machine | one command to update every package manager present — apt, dnf, pacman, paru/yay (AUR), snap, flatpak, global npm, pipx, uv tools, brew (formulae + casks + autoremove, run first on macOS), mas, fwupd, macOS `softwareupdate`, and a report of a newer distro release. Everything ordinary runs unattended, orphan removal and major npm bumps included. Only a firmware flash, a distro release upgrade, or a macOS `softwareupdate` is asked about, once, at the end, as a `[y/N]` (`y` or `yes` approve); no answer leaves it undone, and `-f` / `-r` pre-approve. Asks for the sudo password only when a root-requiring backend needs one. `sudo updateall` needs a one-time `sudo ln -s ~/.local/bin/updateall /usr/local/bin/updateall` per machine, since sudo's `secure_path` excludes `~/.local/bin` |
+| `wptc`, `wptc-mcp` | any machine | sandboxed Programmatic Tool Calling CLI and stdio MCP gateway |
+| `wamm`, `wamm-mcp` | any machine | portable AMM Network client, forward-only SSH tunnel manager (`launchd` on macOS, `systemd` on Linux), `wagent wake` integration, and stdio MCP server |
 | `wvault` | any machine | vault client. **Not in this repo** — `wtoken install` ships it privately over ssh, and it carries the vault endpoint and auth header |
 | `wtoken` | **owner host only** | mints and revokes vault tokens. Deliberately not distributed |
 
@@ -357,13 +360,26 @@ can still relay wake packets when `weft-remote-gate` allowlists the fixed
 `~/.local/bin/wremote wake-lan <member>` command (no shell, no caller-supplied
 MAC/IP); otherwise it cannot relay through that host.
 
-### AMM peer mesh & planned tandem rollout (2026-12-11)
+### AMM peer mesh, Mac client & planned tandem rollout (2026-12-16)
 
 Machines that run AMM reuse the mesh's pinned host keys
 (`~/.ssh/weft-mesh_known_hosts`) for AMM's forward-only loopback peer tunnels
-(`amm-peer` / `amm-peer-tunnel@.service`) while keeping separate restricted
-keys (`command="/bin/false"`, `permitopen="127.0.0.1:8765"`) that never carry
-login authority.
+(`amm-peer` / `amm-peer-tunnel@.service` on Linux, `me.unattached.amm-peer.<host>`
+LaunchAgents on macOS) while keeping separate restricted keys
+(`command="/bin/false"`, `permitopen="127.0.0.1:8765"`, `permitlisten="none"`)
+that never carry login authority.
+
+GPU-less client machines (such as `macbook`) connect into the AMM network via
+`wamm setup --hub venge --peers sd,alienware`, forwarding `venge` onto
+`127.0.0.1:8765` (for default `/fleet/v1` and `/fleet/agent/v1` overflow across
+the fleet) plus direct tunnels to `sd` (`:18765`) and wakeable `alienware`
+(`:18766`, woken via `wamm wake alienware` → `wagent wake`). Once
+`~/.config/amm/client.json` is written, `wptc` auto-discovers `amm` (`wamm-mcp`)
+for sandboxed read-only Programmatic Tool Calling (`ptc.call_many` across all
+GPU nodes inside macOS Seatbelt / Linux `bwrap`), and `scripts/amm-mcp` wires
+`wamm-mcp` as `amm` across detected CLIs during normal `wagent sync --local`
+without touching local AMM daemon entries on GPU hosts. Full Mac setup and
+native SwiftUI app docs live in `~/AI/amm/docs/MAC-CLIENT.md`.
 
 **Planned (under review, not yet implemented):** a canary-staged, rollback-safe
 tandem update flow (`wagent rollout`) that updates both `weft-fabric` and AMM
