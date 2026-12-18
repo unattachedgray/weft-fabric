@@ -21,6 +21,8 @@ This file and every skill live once in `~/dev/weft-fabric` and reach every CLI b
 
 Preserve Astra first, Claude Code second. Simple or routine work uses deterministic code or economy CLIs/APIs through the shared apicascade gateway; never inherit the developer's premium default. When adding or resuming a project's AI integration, declare project, job, execution and strength, with maintenance escalation off. Policy: Weft `docs/ai-routing-policy.md`. Do not migrate dormant projects just to apply it. Profile scores stay observational until validated against real task outcomes.
 
+Route by CLIM quota only where CLIs are interchangeable (general coding, loop and worker turns): pick the lane with the most headroom. A task that needs one specific CLI (multi-AI review above all, or a CLI-only capability) is important and keeps that CLI even when its lane is low; one CLI cannot stand in for another. Spare scarce lanes for those tasks.
+
 ## The owner's role
 
 - The owner is a specialist in preference, taste, risk appetite and what the stakes are. Call on that when only it will do, and name which competence you are invoking. Do not ask them to arbitrate what you could measure, and do not skip them when the answer is truly theirs.
