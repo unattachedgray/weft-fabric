@@ -21,18 +21,20 @@ Spec (JSON):
      "mac":   {"local": true, "slots": 6, "dir": "~/dev/sgj-game-project/.lab/mac-directed-play"},
      "venge": {"ssh": ["venge"], "slots": 20, "dir": "~/sgj-farm/lab",
                "wrap": ["hostlease", "heavy", "--name", "sgj", "--"]},
-     "sd":    {"ssh": ["-J", "venge", "sd"], "slots": 4, "dir": "~/sgj-farm/lab"},
+     "sd":    {"ssh": ["sd"], "via": ["venge"], "slots": 1, "dir": "~/sgj-farm/lab",
+               "env": {"PAR": "5"}},          (via: nested ssh, using the via host's own key)
      "alienware": {"ssh": ["-J", "venge", "alienware"], "slots": 12, "dir": "~/sgj-farm/lab",
                    "wake": ["ssh", "venge", "wagent", "wake", "alienware"]}},
    "jobs": ["python3 fair-study.py --seeds 31564-31564 --start 2/3 --out d3-31564-2-3.csv", ...],
    "jobs_file": "jobs.txt",          (alternative: one command per line)
    "sync": ["fair-study.py", "play.ts", "variants.json"],   (copied from the local dir first)
+   "sync_exclude": ["node_modules/", "out/"], "sync_delete": true,
    "check": "shasum fair-study.py play.ts",                 (output must match the local one)
    "pull": ["d3-*.csv", "h1-*/**"],                         (rsync include patterns)
    "retries": 1, "nice": 19, "poll_s": 30, "host_down_after": 10}
 
 Jobs must be safe to run twice: a job on a host that stops answering is started
-again elsewhere. Each job sees WFARM_HOST, WFARM_JOB and WFARM_SLOTS.
+again elsewhere. Each job sees WFARM_HOST, WFARM_JOB, WFARM_SLOTS and the host's "env".
 """
 import json
 import os
@@ -79,9 +81,17 @@ class Host:
         if not self.local and not self.ssh:
             raise ValueError(f'host {name}: give "local": true or an "ssh" destination')
 
+    def ssh_prefix(self):
+        """ssh argv up to the destination; with "via", the inner ssh runs on the via host."""
+        via = list(self.spec.get('via') or [])
+        if via:
+            inner = ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, self.ssh)])
+            return ['ssh', *SSH_OPTS, *via, inner]
+        return ['ssh', *SSH_OPTS, *self.ssh]
+
     def sh(self, script, timeout=120):
         """Run a bash script on the host (login shell, so ~/.local/bin is on PATH)."""
-        argv = ['bash', '-l', '-s'] if self.local else ['ssh', *SSH_OPTS, *self.ssh, 'bash -l -s']
+        argv = ['bash', '-l', '-s'] if self.local else [*self.ssh_prefix(), 'bash -l -s']
         try:
             res = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -92,6 +102,11 @@ class Host:
         return path if self.local else f'{self.ssh[-1]}:{path}'
 
     def rsync_e(self):
+        via = list(self.spec.get('via') or [])
+        if via:
+            # rsync appends "DEST rsync --server ..."; the via host runs the inner ssh to DEST.
+            return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, via), 'ssh', *SSH_OPTS,
+                                    *map(shlex.quote, self.ssh[:-1])])]
         return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, self.ssh[:-1])])]
 
 
@@ -133,7 +148,8 @@ def launch_script(host, name, job, spec):
     nice = int(spec.get('nice', 19))
     inner = (f'{wrap} nice -n {nice} bash -lc "$1"; rc=$?; '
              f'echo $rc > "$2/{jid}.rc.tmp"; mv "$2/{jid}.rc.tmp" "$2/{jid}.rc"').strip()
-    env = f'WFARM_HOST={shlex.quote(host.name)} WFARM_JOB={jid} WFARM_SLOTS={host.slots}'
+    extra = ' '.join(f'{k}={shlex.quote(str(v))}' for k, v in (host.spec.get('env') or {}).items())
+    env = f'WFARM_HOST={shlex.quote(host.name)} WFARM_JOB={jid} WFARM_SLOTS={host.slots} {extra}'.strip()
     return (f'cd {host.dir} || exit 3\nmkdir -p {rd} && RD=$(cd {rd} && pwd) || exit 3\n'
             f'{env} nohup bash -c {shlex.quote(inner)} wfarm-job {shlex.quote(job["cmd"])} "$RD" '
             f'> "$RD/{jid}.log" 2>&1 < /dev/null &\n'
@@ -201,7 +217,11 @@ class Farm:
                 continue
             if self.spec.get('sync') and not h.local:
                 files = list(self.spec['sync'])
-                res = subprocess.run(['rsync', '-az', '--relative', '--timeout=60', *h.rsync_e(), *files,
+                flt = [f'--exclude={x}' for x in self.spec.get('sync_exclude') or []]
+                if self.spec.get('sync_delete'):
+                    flt.append('--delete')
+                rc, _, _ = h.sh(f'mkdir -p {h.dir}', timeout=60)
+                res = subprocess.run(['rsync', '-az', '--relative', '--timeout=60', *flt, *h.rsync_e(), *files,
                                       h.rsync_target(h.dir + '/')], cwd=self.local_dir,
                                      capture_output=True, text=True, timeout=600)
                 if res.returncode != 0:
