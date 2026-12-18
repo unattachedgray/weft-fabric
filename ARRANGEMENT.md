@@ -109,6 +109,12 @@ tools/            symlinked into ~/.local/bin by agentsync
   wamm, wamm-mcp  portable AMM Network client, forward-only SSH tunnel manager (launchd on
                   macOS, systemd on Linux), wake integration, and stdio MCP server (wired
                   on AMM client machines by scripts/amm-mcp)
+  wfarm           run a batch of shell jobs across machines from one queue with no model
+                  in the loop: fills each host's slots, retries elsewhere, resumes after a
+                  crash, rsyncs outputs back; `wfarm wait` returns one summary
+  hostlease       `hostlease heavy -- CMD` runs batch work in a freezable scope;
+                  `hostlease quiet -- CMD` freezes it while a timing measurement runs
+                  (safety thaw timer; config ~/.config/hostlease.json)
   updateall       update every package manager present (apt/dnf/pacman/paru/yay/
                   snap/flatpak/npm/pipx/uv/brew/mas/fwupd/macOS softwareupdate);
                   only firmware, release, and macOS system updates ask

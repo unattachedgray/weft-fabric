@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""wfarm: run a batch of shell jobs across several machines with no model in the loop.
+
+  wfarm run SPEC.json [--detach]   dispatch, watch and collect (resumes an unfinished run)
+  wfarm wait RUN                   block until RUN finishes, then print its summary
+  wfarm status RUN                 compact JSON summary from the local state file
+  wfarm pull RUN                   copy the outputs back again
+  wfarm stop RUN                   stop the coordinator; jobs already started keep running
+
+RUN is the run name or its state folder (.wfarm/NAME under the folder `run` started in).
+
+An agent that used to start shards by hand and poll each host over ssh runs one
+`wfarm run SPEC --detach` and one `wfarm wait`. The coordinator keeps every host's
+slots full from one shared queue (fast hosts take more jobs), polls each host with
+one ssh call per round, retries a failed or lost job on another host, and rsyncs the
+outputs back when the queue is empty. Only the summary reaches the caller.
+
+Spec (JSON):
+  {"name": "dials3",
+   "hosts": {
+     "mac":   {"local": true, "slots": 6, "dir": "~/dev/sgj-game-project/.lab/mac-directed-play"},
+     "venge": {"ssh": ["venge"], "slots": 20, "dir": "~/sgj-farm/lab",
+               "wrap": ["hostlease", "heavy", "--name", "sgj", "--"]},
+     "sd":    {"ssh": ["-J", "venge", "sd"], "slots": 4, "dir": "~/sgj-farm/lab"},
+     "alienware": {"ssh": ["-J", "venge", "alienware"], "slots": 12, "dir": "~/sgj-farm/lab",
+                   "wake": ["ssh", "venge", "wagent", "wake", "alienware"]}},
+   "jobs": ["python3 fair-study.py --seeds 31564-31564 --start 2/3 --out d3-31564-2-3.csv", ...],
+   "jobs_file": "jobs.txt",          (alternative: one command per line)
+   "sync": ["fair-study.py", "play.ts", "variants.json"],   (copied from the local dir first)
+   "check": "shasum fair-study.py play.ts",                 (output must match the local one)
+   "pull": ["d3-*.csv", "h1-*/**"],                         (rsync include patterns)
+   "retries": 1, "nice": 19, "poll_s": 30, "host_down_after": 10}
+
+Jobs must be safe to run twice: a job on a host that stops answering is started
+again elsewhere. Each job sees WFARM_HOST, WFARM_JOB and WFARM_SLOTS.
+"""
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10',
+            '-o', 'ServerAliveCountMax=3']
+FINAL = ('done', 'failed')
+
+
+def now():
+    return time.time()
+
+
+def atomic_write(path, data):
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(data, indent=1))
+    os.replace(tmp, path)
+
+
+def offline():
+    """The owner turns the network off at times; clim's verdict says so without probing."""
+    try:
+        q = json.loads((Path.home() / '.local/state/clim/quota.json').read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(q.get('offline_since'))
+
+
+class Host:
+    def __init__(self, name, spec):
+        self.name = name
+        self.spec = spec
+        self.local = bool(spec.get('local'))
+        self.ssh = list(spec.get('ssh') or [])
+        self.slots = int(spec.get('slots') or 1)
+        self.dir = spec.get('dir') or '.'
+        if not self.local and not self.ssh:
+            raise ValueError(f'host {name}: give "local": true or an "ssh" destination')
+
+    def sh(self, script, timeout=120):
+        """Run a bash script on the host (login shell, so ~/.local/bin is on PATH)."""
+        argv = ['bash', '-l', '-s'] if self.local else ['ssh', *SSH_OPTS, *self.ssh, 'bash -l -s']
+        try:
+            res = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 255, '', 'timeout'
+        return res.returncode, res.stdout, res.stderr
+
+    def rsync_target(self, path):
+        return path if self.local else f'{self.ssh[-1]}:{path}'
+
+    def rsync_e(self):
+        return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, self.ssh[:-1])])]
+
+
+def load_spec(path):
+    spec = json.loads(Path(path).read_text())
+    base = Path(path).resolve().parent
+    jobs = list(spec.get('jobs') or [])
+    if spec.get('jobs_file'):
+        jf = Path(spec['jobs_file'])
+        jf = jf if jf.is_absolute() else base / jf
+        jobs += [ln.strip() for ln in jf.read_text().splitlines() if ln.strip() and not ln.startswith('#')]
+    if not jobs:
+        raise ValueError('spec has no jobs')
+    if not spec.get('name'):
+        raise ValueError('spec needs a name')
+    spec['jobs'] = jobs
+    return spec
+
+
+def run_dir_for(name_or_dir):
+    p = Path(name_or_dir)
+    if (p / 'state.json').is_file():
+        return p
+    p = Path('.wfarm') / str(name_or_dir)
+    if (p / 'state.json').is_file():
+        return p
+    raise FileNotFoundError(f'no wfarm run {name_or_dir!r} here (looked for .wfarm/NAME/state.json)')
+
+
+def remote_run_dir(host, name):
+    return f'{host.dir}/.wfarm/{name}'
+
+
+def launch_script(host, name, job, spec):
+    """Start one job detached, in the host's work dir; its log, pid and exit code go to the run dir."""
+    rd = remote_run_dir(host, name)
+    jid = job['id']
+    wrap = ' '.join(shlex.quote(w) for w in (host.spec.get('wrap') or []))
+    nice = int(spec.get('nice', 19))
+    inner = (f'{wrap} nice -n {nice} bash -lc "$1"; rc=$?; '
+             f'echo $rc > "$2/{jid}.rc.tmp"; mv "$2/{jid}.rc.tmp" "$2/{jid}.rc"').strip()
+    env = f'WFARM_HOST={shlex.quote(host.name)} WFARM_JOB={jid} WFARM_SLOTS={host.slots}'
+    return (f'cd {host.dir} || exit 3\nmkdir -p {rd} && RD=$(cd {rd} && pwd) || exit 3\n'
+            f'{env} nohup bash -c {shlex.quote(inner)} wfarm-job {shlex.quote(job["cmd"])} "$RD" '
+            f'> "$RD/{jid}.log" 2>&1 < /dev/null &\n'
+            f'echo $! > "$RD/{jid}.pid"\necho WFARM-STARTED {jid}\n')
+
+
+def poll_script(host, name, ids):
+    rd = remote_run_dir(host, name)
+    lines = [f'cd {rd} 2>/dev/null || {{ echo WFARM-NODIR; exit 0; }}', f'for i in {" ".join(map(str, ids))}; do',
+             '  if [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
+             '  elif kill -0 "$(cat $i.pid 2>/dev/null)" 2>/dev/null; then echo "R $i";',
+             '  elif [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
+             '  else echo "L $i"; fi', 'done', 'echo WFARM-POLLED']
+    return '\n'.join(lines) + '\n'
+
+
+class Farm:
+    def __init__(self, spec, run_dir, log):
+        self.spec = spec
+        self.name = spec['name']
+        self.dir = Path(run_dir)
+        self.log = log
+        self.hosts = {n: Host(n, h) for n, h in spec['hosts'].items()}
+        local = [h for h in self.hosts.values() if h.local]
+        self.local_dir = Path(os.path.expanduser(spec.get('local_dir') or (local[0].dir if local else '.')))
+        self.state_path = self.dir / 'state.json'
+        if self.state_path.is_file():
+            self.state = json.loads(self.state_path.read_text())
+            self.say(f'resuming run {self.name}')
+        else:
+            self.state = dict(name=self.name, started=now(), finished=None,
+                              hosts={n: dict(status='new', fails=0, note='') for n in self.hosts},
+                              jobs=[dict(id=i + 1, cmd=c, status='queued', host=None, attempts=0,
+                                         tried=[], rc=None, started=None, ended=None)
+                                    for i, c in enumerate(spec['jobs'])])
+        self.save()
+
+    def say(self, msg):
+        self.log.write(time.strftime('%Y-%m-%d %H:%M:%S ') + msg + '\n')
+        self.log.flush()
+
+    def save(self):
+        atomic_write(self.state_path, self.state)
+
+    # --- preparation -----------------------------------------------------
+    def prepare(self):
+        check_ref = None
+        if self.spec.get('check'):
+            res = subprocess.run(['bash', '-lc', self.spec['check']], cwd=self.local_dir,
+                                 capture_output=True, text=True, timeout=300)
+            check_ref = res.stdout.strip()
+        for h in self.hosts.values():
+            hs = self.state['hosts'][h.name]
+            if hs['status'] in ('ready', 'down'):
+                continue
+            if h.spec.get('wake'):
+                try:
+                    subprocess.run(h.spec['wake'], capture_output=True, text=True, timeout=240)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    self.say(f'{h.name}: wake failed: {exc}')
+            rc, _, err = h.sh(f'mkdir -p {h.dir}/.wfarm/{self.name} && echo ok', timeout=60)
+            if rc != 0:
+                hs.update(status='down', note=f'unreachable: {err.strip()[:160]}')
+                self.say(f'{h.name}: unreachable, skipped')
+                continue
+            if self.spec.get('sync') and not h.local:
+                files = list(self.spec['sync'])
+                res = subprocess.run(['rsync', '-az', '--relative', '--timeout=60', *h.rsync_e(), *files,
+                                      h.rsync_target(h.dir + '/')], cwd=self.local_dir,
+                                     capture_output=True, text=True, timeout=600)
+                if res.returncode != 0:
+                    hs.update(status='down', note=f'sync failed: {res.stderr.strip()[:160]}')
+                    self.say(f'{h.name}: sync failed, skipped')
+                    continue
+            if check_ref is not None:
+                rc, out, _ = h.sh(f'cd {h.dir} && {self.spec["check"]}', timeout=300)
+                if out.strip() != check_ref:
+                    hs.update(status='down', note='check output differs from the local one')
+                    self.say(f'{h.name}: check mismatch, skipped')
+                    continue
+            hs.update(status='ready', note='')
+        self.save()
+        if not any(s['status'] == 'ready' for s in self.state['hosts'].values()):
+            raise RuntimeError('no host is ready: ' + json.dumps(self.state['hosts']))
+
+    # --- dispatch and polling -------------------------------------------
+    def running_on(self, host):
+        return [j for j in self.state['jobs'] if j['status'] == 'running' and j['host'] == host]
+
+    def requeue(self, job, why):
+        retries = int(self.spec.get('retries', 1))
+        if job['attempts'] > retries:
+            job.update(status='failed', ended=now())
+            self.say(f'job {job["id"]} failed for good ({why})')
+        else:
+            job.update(status='queued', host=None)
+            self.say(f'job {job["id"]} requeued ({why})')
+
+    def dispatch(self):
+        queue = [j for j in self.state['jobs'] if j['status'] == 'queued']
+        if not queue:
+            return
+        for h in self.hosts.values():
+            if self.state['hosts'][h.name]['status'] != 'ready':
+                continue
+            free = h.slots - len(self.running_on(h.name))
+            if free <= 0:
+                continue
+            # A retried job goes to a host it has not tried, while one is ready.
+            ready = {n for n, st in self.state['hosts'].items() if st['status'] == 'ready'}
+            picks = [j for j in queue if j['status'] == 'queued'
+                     and (h.name not in j['tried'] or ready <= set(j['tried']))][:free]
+            if not picks:
+                continue
+            script = ''.join(launch_script(h, self.name, j, self.spec) for j in picks)
+            rc, out, err = h.sh(script, timeout=120)
+            started = {int(ln.split()[1]) for ln in out.splitlines() if ln.startswith('WFARM-STARTED ')}
+            for j in picks:
+                if j['id'] in started:
+                    j.update(status='running', host=h.name, started=now(), attempts=j['attempts'] + 1)
+                    j['tried'].append(h.name)
+                    j['log'] = (os.path.expanduser(f'{remote_run_dir(h, self.name)}/{j["id"]}.log') if h.local
+                                else str(self.dir / 'hosts' / h.name / f'{j["id"]}.log'))
+            if rc != 0 and not started:
+                self.host_failed(h, f'launch failed: {err.strip()[:120]}')
+        self.save()
+
+    def host_failed(self, h, why):
+        hs = self.state['hosts'][h.name]
+        hs['fails'] += 1
+        hs['note'] = why
+        if hs['fails'] >= int(self.spec.get('host_down_after', 10)):
+            hs['status'] = 'down'
+            self.say(f'{h.name}: down after {hs["fails"]} failed contacts; its running jobs go elsewhere')
+            for j in self.running_on(h.name):
+                self.requeue(j, f'{h.name} down')
+
+    def poll(self):
+        for h in self.hosts.values():
+            jobs = self.running_on(h.name)
+            if not jobs:
+                continue
+            rc, out, err = h.sh(poll_script(h, self.name, [j['id'] for j in jobs]), timeout=90)
+            if 'WFARM-POLLED' not in out:
+                self.host_failed(h, f'poll failed: {err.strip()[:120]}')
+                continue
+            self.state['hosts'][h.name]['fails'] = 0
+            by_id = {j['id']: j for j in jobs}
+            for ln in out.splitlines():
+                parts = ln.split()
+                if len(parts) < 2 or parts[0] not in ('D', 'R', 'L') or not parts[1].isdigit():
+                    continue
+                job = by_id.get(int(parts[1]))
+                if not job:
+                    continue
+                if parts[0] == 'D':
+                    code = int(parts[2]) if len(parts) > 2 and parts[2].lstrip('-').isdigit() else -1
+                    job['rc'] = code
+                    if code == 0:
+                        job.update(status='done', ended=now())
+                    else:
+                        self.requeue(job, f'exit {code} on {h.name}')
+                elif parts[0] == 'L':
+                    self.requeue(job, f'lost on {h.name}')
+        self.save()
+
+    def finished(self):
+        return all(j['status'] in FINAL for j in self.state['jobs'])
+
+    def loop(self):
+        poll_s = max(5, int(self.spec.get('poll_s', 30)))
+        self.prepare()
+        while not self.finished():
+            if offline():
+                time.sleep(poll_s)
+                continue
+            self.dispatch()
+            time.sleep(poll_s)
+            self.poll()
+            if not any(s['status'] == 'ready' for s in self.state['hosts'].values()):
+                self.say('every host is down; stopping with the queue unfinished')
+                break
+        self.pull()
+        self.state['finished'] = now()
+        self.save()
+        self.say('finished: ' + json.dumps(summary(self.state)))
+
+    # --- collection -------------------------------------------------------
+    def pull(self):
+        pats = list(self.spec.get('pull') or [])
+        for h in self.hosts.values():
+            if h.local or self.state['hosts'][h.name]['status'] == 'new':
+                continue
+            dest = self.dir / 'hosts' / h.name
+            dest.mkdir(parents=True, exist_ok=True)
+            steps = [(['--include=*.log', '--include=*.rc', '--exclude=*'],
+                      h.rsync_target(remote_run_dir(h, self.name) + '/'), str(dest) + '/')]
+            if pats:
+                inc = ['--include=*/'] + [f'--include={p}' for p in pats] + ['--exclude=*', '--prune-empty-dirs']
+                steps.append((inc, h.rsync_target(h.dir + '/'), str(self.local_dir) + '/'))
+            for flt, src, dst in steps:
+                for attempt in range(5):
+                    res = subprocess.run(['rsync', '-az', '--partial', '--timeout=60', *h.rsync_e(), *flt, src, dst],
+                                         capture_output=True, text=True, timeout=3600)
+                    if res.returncode == 0:
+                        break
+                    time.sleep(10)
+                else:
+                    self.say(f'{h.name}: pull failed: {res.stderr.strip()[:200]}')
+                    self.state['hosts'][h.name]['note'] = 'pull failed; run `wfarm pull`'
+
+
+def summary(state, run_dir=None):
+    jobs = state['jobs']
+    count = {}
+    for j in jobs:
+        count[j['status']] = count.get(j['status'], 0) + 1
+    per_host = {}
+    for j in jobs:
+        if j['host'] and j['status'] == 'done':
+            ph = per_host.setdefault(j['host'], dict(done=0, job_s=0))
+            ph['done'] += 1
+            ph['job_s'] += int((j['ended'] or now()) - (j['started'] or now()))
+    for name, hs in state['hosts'].items():
+        ph = per_host.setdefault(name, dict(done=0, job_s=0))
+        ph['status'] = hs['status']
+        if hs.get('note'):
+            ph['note'] = hs['note']
+        ph['running'] = sum(1 for j in jobs if j['status'] == 'running' and j['host'] == name)
+    failed = []
+    for j in jobs:
+        if j['status'] != 'failed' or len(failed) >= 5:
+            continue
+        item = dict(id=j['id'], rc=j['rc'], cmd=j['cmd'][:160], tried=j['tried'])
+        if j.get('log'):
+            log = Path(j['log'])
+            if log.is_file():
+                item['tail'] = log.read_text(errors='replace').strip().splitlines()[-5:]
+        failed.append(item)
+    end = state.get('finished') or now()
+    return dict(name=state['name'], total=len(jobs), counts=count, finished=bool(state.get('finished')),
+                elapsed_s=int(end - state['started']), hosts=per_host, failed=failed)
+
+
+def cmd_run(spec_path, detach):
+    spec = load_spec(spec_path)
+    run_dir = Path('.wfarm') / spec['name']
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / 'spec.json').write_text(json.dumps(spec, indent=1))
+    if detach:
+        log = open(run_dir / 'coordinator.log', 'a')
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), 'run', str(run_dir / 'spec.json')],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True, cwd=os.getcwd())
+        (run_dir / 'coordinator.pid').write_text(str(proc.pid))
+        print(json.dumps(dict(name=spec['name'], run_dir=str(run_dir), pid=proc.pid, jobs=len(spec['jobs']))))
+        return 0
+    (run_dir / 'coordinator.pid').write_text(str(os.getpid()))
+    with open(run_dir / 'coordinator.log', 'a') as log:
+        farm = Farm(spec, run_dir, log)
+        farm.loop()
+    print(json.dumps(summary(farm.state, run_dir), indent=1))
+    return 0 if all(j['status'] == 'done' for j in farm.state['jobs']) else 1
+
+
+def coordinator_alive(run_dir):
+    try:
+        os.kill(int((run_dir / 'coordinator.pid').read_text()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def cmd_status(run):
+    rd = run_dir_for(run)
+    s = summary(json.loads((rd / 'state.json').read_text()), rd)
+    s['coordinator'] = 'running' if coordinator_alive(rd) else 'stopped'
+    print(json.dumps(s, indent=1))
+    return 0
+
+
+def cmd_wait(run):
+    rd = run_dir_for(run)
+    while True:
+        state = json.loads((rd / 'state.json').read_text())
+        if state.get('finished') or not coordinator_alive(rd):
+            break
+        time.sleep(15)
+    return cmd_status(run)
+
+
+def cmd_pull(run):
+    rd = run_dir_for(run)
+    spec = json.loads((rd / 'spec.json').read_text())
+    with open(rd / 'coordinator.log', 'a') as log:
+        farm = Farm(spec, rd, log)
+        farm.pull()
+        farm.save()
+    return cmd_status(run)
+
+
+def cmd_stop(run):
+    rd = run_dir_for(run)
+    try:
+        os.kill(int((rd / 'coordinator.pid').read_text()), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    return cmd_status(run)
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0
+    sub, rest = argv[0], argv[1:]
+    if sub == 'run' and rest:
+        return cmd_run(rest[0], '--detach' in rest[1:])
+    if sub in ('status', 'wait', 'pull', 'stop') and rest:
+        return dict(status=cmd_status, wait=cmd_wait, pull=cmd_pull, stop=cmd_stop)[sub](rest[0])
+    sys.exit('usage: wfarm run SPEC.json [--detach] | wait RUN | status RUN | pull RUN | stop RUN')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

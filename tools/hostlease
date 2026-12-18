@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""hostlease: keep heavy batch work from spoiling a timing measurement on the same machine.
+
+  hostlease heavy [--name N] -- CMD...    run CMD as a freezable batch scope
+  hostlease quiet [--max S] -- CMD...     freeze heavy work, run CMD, thaw it again
+  hostlease status                        JSON: quiet holder, heavy and frozen units
+  hostlease thaw                          thaw every heavy unit now (repair)
+
+Heavy work (simulation farms, training) runs under `hostlease heavy`, which puts it
+in a systemd user scope named hostlease-heavy-*. A measurement that needs a quiet
+CPU (frame times, benchmarks) runs under `hostlease quiet`: it freezes those scopes
+and any unit matching the configured patterns, runs the measurement, and thaws
+them. Frozen work resumes exactly where it stopped, so a batch loses only the
+wall time of the measurement. One quiet holder at a time; a second one waits.
+
+A safety timer thaws everything after --max seconds (default 1200) even if the
+quiet holder is killed, so a crash can never leave a batch frozen.
+
+Config ~/.config/hostlease.json: {"heavy": ["hostlease-heavy-*.scope", "sgj-train-*.service"],
+"exclude": ["sgj-dev-dashboard.service"], "max_s": 1200}. Without systemd (macOS) `heavy` runs CMD unchanged and `quiet`
+runs CMD without freezing anything.
+"""
+from __future__ import annotations
+
+import fcntl
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_HEAVY = ['hostlease-heavy-*.scope', 'sgj-train-*.service']
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'hostlease'
+CONFIG = Path(os.environ.get('HOSTLEASE_CONFIG') or Path.home() / '.config/hostlease.json')
+
+
+def config() -> dict:
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.setdefault('heavy', DEFAULT_HEAVY)
+    cfg.setdefault('exclude', [])
+    cfg.setdefault('max_s', 1200)
+    return cfg
+
+
+def have_systemd() -> bool:
+    if os.environ.get('HOSTLEASE_NO_SYSTEMD') == '1' or not shutil.which('systemctl'):
+        return False
+    res = subprocess.run(['systemctl', '--user', 'is-system-running'], capture_output=True, text=True)
+    return res.stdout.strip() in ('running', 'degraded', 'starting')
+
+
+def sctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, check=check)
+
+
+def heavy_units(patterns: list[str], exclude: list[str] = ()) -> list[dict]:
+    res = sctl('list-units', '--type=service,scope', '--state=active', '--plain', '--no-legend', '--no-pager')
+    names = [ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()]
+    own = own_unit()
+    out = []
+    for name in names:
+        if name == own or not any(fnmatch.fnmatchcase(name, p) for p in patterns) \
+                or any(fnmatch.fnmatchcase(name, p) for p in exclude):
+            continue
+        st = sctl('show', '-p', 'FreezerState', '--value', name).stdout.strip()
+        out.append(dict(unit=name, freezer=st or 'unknown'))
+    return out
+
+
+def own_unit() -> str:
+    try:
+        cg = Path('/proc/self/cgroup').read_text()
+    except OSError:
+        return ''
+    m = re.findall(r'/([^/]+\.(?:service|scope))', cg)
+    return m[-1] if m else ''
+
+
+def cmd_heavy(name: str, argv: list[str]) -> int:
+    if not argv:
+        sys.exit('hostlease heavy: give a command after --')
+    if not have_systemd():
+        os.execvp(argv[0], argv)
+    label = re.sub(r'[^A-Za-z0-9_.-]+', '-', name or Path(argv[0]).name)[:40]
+    unit = f'hostlease-heavy-{label}-{os.getpid()}'
+    os.execvp('systemd-run', ['systemd-run', '--user', '--scope', '--quiet', '--collect',
+                              f'--unit={unit}', '--', *argv])
+    return 0  # not reached
+
+
+def thaw(units: list[str]) -> None:
+    for u in units:
+        sctl('thaw', u)
+
+
+def cmd_quiet(max_s: int | None, argv: list[str]) -> int:
+    if not argv:
+        sys.exit('hostlease quiet: give a command after --')
+    cfg = config()
+    max_s = int(max_s or cfg['max_s'])
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / 'quiet.lock', 'a+')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('hostlease: another quiet lease is held; waiting', file=sys.stderr, flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    frozen: list[str] = []
+    timer = ''
+    t0 = time.monotonic()
+    load0 = os.getloadavg()[0]
+    if have_systemd():
+        units = [u['unit'] for u in heavy_units(cfg['heavy'], cfg['exclude']) if u['freezer'] == 'running']
+        if units:
+            timer = f'hostlease-thaw-{os.getpid()}'
+            # Safety net first: thaw even if this process is killed before its finally block.
+            sctl('stop', f'{timer}.timer')
+            subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={timer}',
+                            f'--on-active={max_s}', 'systemctl', '--user', 'thaw', *units],
+                           capture_output=True, text=True)
+            for u in units:
+                if sctl('freeze', u).returncode == 0:
+                    frozen.append(u)
+    (STATE / 'quiet.json').write_text(json.dumps(dict(pid=os.getpid(), since=time.time(), max_s=max_s,
+                                                      frozen=frozen, cmd=argv[:6])))
+    print(f'hostlease: quiet lease, froze {len(frozen)} unit(s) (load {load0:.1f})'
+          + (f': {", ".join(frozen[:6])}' if frozen else ''), file=sys.stderr, flush=True)
+    env = dict(os.environ, HOSTLEASE_QUIET='1')
+    proc = subprocess.Popen(argv, env=env)
+
+    def forward(sig, _frame):
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, forward)
+    try:
+        rc = proc.wait()
+    finally:
+        thaw(frozen)
+        if timer:
+            sctl('stop', f'{timer}.timer')
+        try:
+            (STATE / 'quiet.json').unlink()
+        except OSError:
+            pass
+        print(f'hostlease: thawed {len(frozen)} unit(s) after {time.monotonic() - t0:.0f} s',
+              file=sys.stderr, flush=True)
+    return rc
+
+
+def cmd_status() -> int:
+    cfg = config()
+    holder = None
+    try:
+        holder = json.loads((STATE / 'quiet.json').read_text())
+        try:
+            os.kill(int(holder['pid']), 0)
+        except OSError:
+            holder['stale'] = True
+    except (OSError, ValueError):
+        pass
+    units = heavy_units(cfg['heavy'], cfg['exclude']) if have_systemd() else []
+    print(json.dumps(dict(quiet=holder, heavy=units, patterns=cfg['heavy'],
+                          load1=round(os.getloadavg()[0], 2), cpus=os.cpu_count()), indent=1))
+    return 0
+
+
+def cmd_thaw() -> int:
+    units = [u['unit'] for u in heavy_units(config()['heavy'], config()['exclude']) if u['freezer'] != 'running']
+    thaw(units)
+    print(json.dumps(dict(thawed=units)))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0
+    sub, rest = argv[0], argv[1:]
+    opts: dict[str, str] = {}
+    while rest and rest[0] != '--' and rest[0].startswith('--'):
+        key = rest.pop(0)[2:]
+        if not rest:
+            sys.exit(f'hostlease: --{key} needs a value')
+        opts[key] = rest.pop(0)
+    if rest and rest[0] == '--':
+        rest = rest[1:]
+    if sub == 'heavy':
+        return cmd_heavy(opts.get('name', ''), rest)
+    if sub == 'quiet':
+        return cmd_quiet(int(opts['max']) if 'max' in opts else None, rest)
+    if sub == 'status':
+        return cmd_status()
+    if sub == 'thaw':
+        return cmd_thaw()
+    sys.exit(f'hostlease: unknown command {sub!r} (heavy, quiet, status, thaw)')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
