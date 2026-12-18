@@ -111,7 +111,8 @@ tools/            symlinked into ~/.local/bin by agentsync
                   on AMM client machines by scripts/amm-mcp)
   wfarm           run a batch of shell jobs across machines from one queue with no model
                   in the loop: fills each host's slots, retries elsewhere, resumes after a
-                  crash, rsyncs outputs back; `wfarm wait` returns one summary
+                  crash, rsyncs outputs back; `wfarm wait` returns one summary. Hosts that
+                  go offline or get busy (game, playtest) keep their jobs and rejoin later
   hostlease       `hostlease heavy -- CMD` runs batch work in a freezable scope;
                   `hostlease quiet -- CMD` freezes it while a timing measurement runs
                   (safety thaw timer; config ~/.config/hostlease.json)

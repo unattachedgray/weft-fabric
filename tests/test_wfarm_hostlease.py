@@ -94,6 +94,83 @@ class WfarmTest(unittest.TestCase):
             self.assertIn("no jobs", res.stderr)
 
 
+FAKE_SSH = ("#!/bin/bash\n"
+            "while [ $# -gt 0 ]; do case \"$1\" in -o|-J|-p|-i) shift 2;; -*) shift;; *) break;; esac; done\n"
+            "[ -e \"$FAKE_DOWN/$1\" ] && { echo 'ssh: connect: no route' >&2; exit 255; }\n"
+            "echo \"$1\" >> \"$FAKE_SSH_LOG\"; shift\n"
+            "exec bash -c \"$*\"\n")
+
+
+class WfarmRegroupTest(unittest.TestCase):
+    """Hosts that drop off, come back, get busy, or lack a capability (fake ssh, real processes)."""
+
+    def setup(self, tmp):
+        bin_dir, down = Path(tmp, "bin"), Path(tmp, "down")
+        bin_dir.mkdir()
+        down.mkdir()
+        (bin_dir / "ssh").write_text(FAKE_SSH)
+        (bin_dir / "ssh").chmod(0o755)
+        env = dict(os.environ, HOME=tmp, FAKE_SSH_LOG=str(Path(tmp, "ssh.log")), FAKE_DOWN=str(down),
+                   WFARM_BUSY_PROBE="flags", PATH=f"{bin_dir}:{os.environ['PATH']}")
+        return down, env
+
+    def run_spec(self, tmp, spec, env):
+        Path(tmp, "spec.json").write_text(json.dumps(spec))
+        res = subprocess.run([sys.executable, WFARM, "run", "spec.json"], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=240)
+        log = Path(tmp, ".wfarm", spec["name"], "coordinator.log").read_text()
+        return res, log
+
+    def test_unreachable_host_rejoins_and_loses_the_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            down, env = self.setup(tmp)
+            r1, r2 = Path(tmp, "r1"), Path(tmp, "r2")
+            # Job 1 cuts r1 off as soon as it starts there and would run a minute; job 2 reconnects r1 later.
+            spec = {
+                "name": "g", "poll_s": 5, "retries": 0, "host_down_after": 1, "reprobe_s": 5, "orphan_s": 5,
+                "hosts": {"r1": {"ssh": ["hostA"], "slots": 1, "dir": str(r1)},
+                          "r2": {"ssh": ["hostB"], "slots": 2, "dir": str(r2)}},
+                "jobs": [f'if [ $WFARM_HOST = r1 ]; then touch {down}/hostA; sleep 60; fi; echo $WFARM_HOST > one.txt',
+                         f"sleep 25; rm -f {down}/hostA"],
+            }
+            res, log = self.run_spec(tmp, spec, env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr + log)
+            out = json.loads(res.stdout)
+            self.assertEqual(out["counts"], {"done": 2})
+            self.assertIn("r1: unreachable", log)
+            self.assertIn("extra run on r2", log)
+            self.assertIn("r1: ready again", log)
+            self.assertEqual((r2 / "one.txt").read_text().strip(), "r2")
+            self.assertFalse((r1 / "one.txt").exists())
+            self.assertTrue((r1 / ".wfarm" / "g" / "1.cancelled").exists())
+
+    def test_busy_host_tags_and_alternate_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            down, env = self.setup(tmp)
+            busy = Path(tmp, "busy")
+            busy.mkdir()
+            (busy / "r1").touch()
+            (down / "deadhost").touch()
+            r1, r2 = Path(tmp, "r1"), Path(tmp, "r2")
+            spec = {
+                "name": "b", "poll_s": 5, "retries": 0,
+                "busy_check": f'[ -e "{busy}/$WFARM_HOST" ]',
+                "hosts": {"r1": {"ssh": ["hostA"], "slots": 2, "dir": str(r1), "tags": ["gpu"]},
+                          "r2": {"ssh": ["deadhost"], "alt": [{"ssh": ["hostB"]}], "slots": 2, "dir": str(r2)}},
+                "jobs": [{"cmd": "echo $WFARM_HOST > gpu1.txt", "needs": ["gpu"]},
+                         {"cmd": "echo $WFARM_HOST > gpu2.txt", "needs": ["gpu"]},
+                         f"sleep 12; rm -f {busy}/r1; echo $WFARM_HOST > plain.txt"],
+            }
+            res, log = self.run_spec(tmp, spec, env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr + log)
+            self.assertEqual(json.loads(res.stdout)["counts"], {"done": 3})
+            self.assertIn("r1: busy (busy_check)", log)
+            self.assertIn("r1: free again", log)
+            self.assertTrue((r1 / "gpu1.txt").exists() and (r1 / "gpu2.txt").exists())
+            self.assertEqual((r2 / "plain.txt").read_text().strip(), "r2")
+            self.assertNotIn("deadhost", Path(tmp, "ssh.log").read_text())
+
+
 class HostleaseTest(unittest.TestCase):
     """Without systemd both commands run the command unchanged and keep its exit code."""
 

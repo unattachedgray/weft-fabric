@@ -33,8 +33,25 @@ Spec (JSON):
    "pull": ["d3-*.csv", "h1-*/**"],                         (rsync include patterns)
    "retries": 1, "nice": 19, "poll_s": 30, "host_down_after": 10}
 
-Jobs must be safe to run twice: a job on a host that stops answering is started
-again elsewhere. Each job sees WFARM_HOST, WFARM_JOB, WFARM_SLOTS and the host's "env".
+More host keys: "tags": ["gpu"] (a job given as {"cmd": ..., "needs": ["gpu"]} runs only
+on hosts with every tag it needs); "alt": [{"ssh": [...], "via": [...]}] (routes tried in
+order when the main one cannot connect, e.g. sd direct first, then through venge).
+More spec keys: "reprobe_s" (300), "orphan_s" (900), "busy_move_s" (120),
+"wake_every_s" (900), "busy_check" (extra shell test; success means busy), "pull_every_s".
+
+Regroup. A host that stops answering is "unreachable", not lost: its jobs keep running
+there (they are detached), the coordinator probes it again every reprobe_s, and when it
+answers the finished results are collected. After orphan_s, an idle host starts a second
+copy of a job stuck there; the first copy to finish counts and the other is stopped.
+A host with "wake" that is asleep is woken only when jobs wait for it.
+
+Busy. A host is busy while a playtest holds hostlease quiet, a game runs (Feral game mode
+or a Wine server), a busy_check succeeds, or ~/.config/wfarm/busy exists. A busy host gets
+no new jobs, and after busy_move_s its running jobs get a second copy elsewhere.
+When the coordinator's own machine is offline (clim's verdict), it makes no calls and waits.
+
+Jobs must be safe to run twice, and should write outputs under a name no other job uses.
+Each job sees WFARM_HOST, WFARM_JOB, WFARM_SLOTS and the host's "env".
 """
 import json
 import os
@@ -75,39 +92,62 @@ class Host:
         self.name = name
         self.spec = spec
         self.local = bool(spec.get('local'))
-        self.ssh = list(spec.get('ssh') or [])
         self.slots = int(spec.get('slots') or 1)
         self.dir = spec.get('dir') or '.'
-        if not self.local and not self.ssh:
+        self.tags = set(spec.get('tags') or [])
+        # Routes in order of preference: the main one, then "alt" ones (e.g. through another host).
+        self.routes = [dict(ssh=list(spec.get('ssh') or []), via=list(spec.get('via') or []))]
+        self.routes += [dict(ssh=list(r.get('ssh') or []), via=list(r.get('via') or [])) for r in spec.get('alt') or []]
+        self.route = 0
+        if not self.local and not self.routes[0]['ssh']:
             raise ValueError(f'host {name}: give "local": true or an "ssh" destination')
 
-    def ssh_prefix(self):
-        """ssh argv up to the destination; with "via", the inner ssh runs on the via host."""
-        via = list(self.spec.get('via') or [])
-        if via:
-            inner = ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, self.ssh)])
-            return ['ssh', *SSH_OPTS, *via, inner]
-        return ['ssh', *SSH_OPTS, *self.ssh]
+    @property
+    def ssh(self):
+        return self.routes[self.route]['ssh']
 
-    def sh(self, script, timeout=120):
-        """Run a bash script on the host (login shell, so ~/.local/bin is on PATH)."""
-        argv = ['bash', '-l', '-s'] if self.local else [*self.ssh_prefix(), 'bash -l -s']
+    def ssh_prefix(self, route=None):
+        """ssh argv up to the destination; with "via", the inner ssh runs on the via host."""
+        r = self.routes[self.route if route is None else route]
+        if r['via']:
+            inner = ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, r['ssh'])])
+            return ['ssh', *SSH_OPTS, *r['via'], inner]
+        return ['ssh', *SSH_OPTS, *r['ssh']]
+
+    def _run(self, argv, script, timeout):
         try:
             res = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 255, '', 'timeout'
         return res.returncode, res.stdout, res.stderr
 
+    def sh(self, script, timeout=120):
+        """Run a bash script on the host (login shell, so ~/.local/bin is on PATH).
+
+        ssh exits 255 when it cannot connect; then the other routes are tried and the
+        first that works becomes the current one.
+        """
+        if self.local:
+            return self._run(['bash', '-l', '-s'], script, timeout)
+        order = [self.route] + [i for i in range(len(self.routes)) if i != self.route]
+        result = (255, '', 'no route')
+        for i in order:
+            result = self._run([*self.ssh_prefix(i), 'bash -l -s'], script, timeout)
+            if result[0] != 255:
+                self.route = i
+                return result
+        return result
+
     def rsync_target(self, path):
         return path if self.local else f'{self.ssh[-1]}:{path}'
 
     def rsync_e(self):
-        via = list(self.spec.get('via') or [])
-        if via:
+        r = self.routes[self.route]
+        if r['via']:
             # rsync appends "DEST rsync --server ..."; the via host runs the inner ssh to DEST.
-            return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, via), 'ssh', *SSH_OPTS,
-                                    *map(shlex.quote, self.ssh[:-1])])]
-        return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, self.ssh[:-1])])]
+            return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, r['via']), 'ssh', *SSH_OPTS,
+                                    *map(shlex.quote, r['ssh'][:-1])])]
+        return ['-e', ' '.join(['ssh', *SSH_OPTS, *map(shlex.quote, r['ssh'][:-1])])]
 
 
 def load_spec(path):
@@ -118,8 +158,9 @@ def load_spec(path):
         jf = Path(spec['jobs_file'])
         jf = jf if jf.is_absolute() else base / jf
         jobs += [ln.strip() for ln in jf.read_text().splitlines() if ln.strip() and not ln.startswith('#')]
-    if not jobs:
-        raise ValueError('spec has no jobs')
+    jobs = [j if isinstance(j, dict) else dict(cmd=j) for j in jobs]
+    if not jobs or not all(j.get('cmd') for j in jobs):
+        raise ValueError('spec has no jobs' if not jobs else 'every job needs a cmd')
     if not spec.get('name'):
         raise ValueError('spec needs a name')
     spec['jobs'] = jobs
@@ -156,17 +197,48 @@ def launch_script(host, name, job, spec):
             f'echo $! > "$RD/{jid}.pid"\necho WFARM-STARTED {jid}\n')
 
 
-def poll_script(host, name, ids):
+# A host is "busy" when its owner needs it: a playtest holds hostlease quiet, a game runs
+# (Feral game mode or a Wine server), or the owner put a flag file there. New jobs then go
+# elsewhere, and jobs that stay stuck there get a second copy on another host.
+BUSY_PROBE = r'''b=""
+[ -f "$HOME/.config/wfarm/busy" ] && b="flag file"
+[ -z "$b" ] && [ -f "$HOME/.local/state/hostlease/quiet.json" ] && b="hostlease quiet"
+[ "${WFARM_BUSY_PROBE:-all}" = all ] || GAMES=no
+[ -z "$b" ] && [ -z "$GAMES" ] && command -v gamemoded >/dev/null 2>&1 && gamemoded -s 2>/dev/null | grep -q "is active" && b="game mode"
+[ -z "$b" ] && [ -z "$GAMES" ] && pgrep -x wineserver >/dev/null 2>&1 && b="wine game"
+'''
+
+
+def poll_script(host, name, ids, busy_extra=''):
     rd = remote_run_dir(host, name)
-    lines = [f'cd {rd} 2>/dev/null || {{ echo WFARM-NODIR; exit 0; }}', f'for i in {" ".join(map(str, ids))}; do',
-             '  if [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
-             '  elif kill -0 "$(cat $i.pid 2>/dev/null)" 2>/dev/null; then echo "R $i";',
-             '  elif [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
-             '  else echo "L $i"; fi', 'done', 'echo WFARM-POLLED']
+    lines = [f'WFARM_HOST={shlex.quote(host.name)}', BUSY_PROBE.strip()]
+    if busy_extra:
+        lines.append(f'[ -z "$b" ] && ( {busy_extra} ) >/dev/null 2>&1 && b="busy_check"')
+    lines.append('[ -n "$b" ] && echo "BUSY $b"')
+    if ids:
+        lines += [f'cd {rd} 2>/dev/null || {{ echo WFARM-NODIR; echo WFARM-POLLED; exit 0; }}',
+                  f'for i in {" ".join(map(str, ids))}; do',
+                  '  if [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
+                  '  elif kill -0 "$(cat $i.pid 2>/dev/null)" 2>/dev/null; then echo "R $i";',
+                  '  elif [ -f $i.rc ]; then echo "D $i $(cat $i.rc)";',
+                  '  else echo "L $i"; fi', 'done']
+    lines.append('echo WFARM-POLLED')
     return '\n'.join(lines) + '\n'
 
 
+def kill_script(host, name, ids):
+    """Stop the losing copies of jobs that finished elsewhere (whole process tree; pgrep -P works on macOS too)."""
+    rd = remote_run_dir(host, name)
+    return (f'cd {rd} 2>/dev/null || exit 0\n'
+            'k() { for c in $(pgrep -P "$1"); do k "$c"; done; kill -TERM "$1" 2>/dev/null; }\n'
+            f'for i in {" ".join(map(str, ids))}; do p=$(cat $i.pid 2>/dev/null); [ -n "$p" ] && k "$p"; '
+            'echo cancelled > $i.cancelled; done\necho WFARM-KILLED\n')
+
+
 class Farm:
+    """Host states: new, ready, unreachable (rejoins when it answers), asleep (has "wake";
+    woken when jobs wait for it), down (failed its check; stays out)."""
+
     def __init__(self, spec, run_dir, log):
         self.spec = spec
         self.name = spec['name']
@@ -176,15 +248,24 @@ class Farm:
         local = [h for h in self.hosts.values() if h.local]
         self.local_dir = Path(os.path.expanduser(spec.get('local_dir') or (local[0].dir if local else '.')))
         self.state_path = self.dir / 'state.json'
+        self.check_ref = None
         if self.state_path.is_file():
             self.state = json.loads(self.state_path.read_text())
             self.say(f'resuming run {self.name}')
         else:
-            self.state = dict(name=self.name, started=now(), finished=None,
-                              hosts={n: dict(status='new', fails=0, note='') for n in self.hosts},
-                              jobs=[dict(id=i + 1, cmd=c, status='queued', host=None, attempts=0,
-                                         tried=[], rc=None, started=None, ended=None)
-                                    for i, c in enumerate(spec['jobs'])])
+            self.state = dict(name=self.name, started=now(), finished=None, hosts={},
+                              jobs=[dict(id=i + 1, cmd=j['cmd'], needs=list(j.get('needs') or []), status='queued',
+                                         host=None, runs=[], attempts=0, tried=[], rc=None, started=None, ended=None)
+                                    for i, j in enumerate(spec['jobs'])])
+        for n in self.hosts:
+            self.state['hosts'].setdefault(n, {})
+            for k, v in dict(status='new', fails=0, note='', synced=False, probed=0, woken=0, unpulled=0, busy='', busy_since=0,
+                                 to_kill=[], losers=False).items():
+                self.state['hosts'][n].setdefault(k, v)
+        for j in self.state['jobs']:  # state files from before "runs"
+            j.setdefault('needs', [])
+            if 'runs' not in j:
+                j['runs'] = [dict(host=j['host'], started=j['started'])] if j['status'] == 'running' else []
         self.save()
 
     def say(self, msg):
@@ -194,54 +275,88 @@ class Farm:
     def save(self):
         atomic_write(self.state_path, self.state)
 
+    def hs(self, h):
+        return self.state['hosts'][h.name if isinstance(h, Host) else h]
+
+    def eligible(self, job, h):
+        return set(job.get('needs') or []) <= h.tags
+
     # --- preparation -----------------------------------------------------
+    def prepare_host(self, h):
+        """Reach, sync and check one host; True when it is ready for jobs."""
+        hs = self.hs(h)
+        hs['probed'] = now()
+        rc, _, err = h.sh(f'mkdir -p {h.dir}/.wfarm/{self.name} && echo ok', timeout=60)
+        if rc != 0:
+            new = 'asleep' if h.spec.get('wake') and hs['status'] in ('new', 'asleep') else 'unreachable'
+            if hs['status'] != new:
+                self.say(f'{h.name}: {new} ({err.strip()[:120]})')
+                hs['lost_since'] = now()
+            hs.update(status=new, note=f'unreachable: {err.strip()[:160]}')
+            return False
+        if self.spec.get('sync') and not h.local and not hs['synced']:
+            flt = [f'--exclude={x}' for x in self.spec.get('sync_exclude') or []]
+            if self.spec.get('sync_delete'):
+                flt.append('--delete')
+            res = subprocess.run(['rsync', '-az', '--relative', '--timeout=60', *flt, *h.rsync_e(),
+                                  *self.spec['sync'], h.rsync_target(h.dir + '/')], cwd=self.local_dir,
+                                 capture_output=True, text=True, timeout=1800)
+            if res.returncode != 0:
+                hs.update(status='unreachable', note=f'sync failed: {res.stderr.strip()[:160]}', lost_since=now())
+                self.say(f'{h.name}: sync failed; will retry')
+                return False
+            hs['synced'] = True
+        if self.check_ref is not None:
+            rc, out, _ = h.sh(f'cd {h.dir} && {self.spec["check"]}', timeout=300)
+            if rc == 255:
+                hs.update(status='unreachable', note='check could not run', lost_since=now())
+                return False
+            if out.strip() != self.check_ref:
+                hs.update(status='down', note='check output differs from the local one')
+                self.say(f'{h.name}: check mismatch, left out')
+                return False
+        if hs['status'] != 'ready':
+            self.say(f'{h.name}: ready' + (' again' if hs['status'] == 'unreachable' else ''))
+        hs.update(status='ready', note='', fails=0)
+        return True
+
     def prepare(self):
-        check_ref = None
         if self.spec.get('check'):
             res = subprocess.run(['bash', '-lc', self.spec['check']], cwd=self.local_dir,
                                  capture_output=True, text=True, timeout=300)
-            check_ref = res.stdout.strip()
+            self.check_ref = res.stdout.strip()
         for h in self.hosts.values():
-            hs = self.state['hosts'][h.name]
-            if hs['status'] in ('ready', 'down'):
-                continue
-            if h.spec.get('wake'):
-                try:
-                    subprocess.run(h.spec['wake'], capture_output=True, text=True, timeout=240)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    self.say(f'{h.name}: wake failed: {exc}')
-            rc, _, err = h.sh(f'mkdir -p {h.dir}/.wfarm/{self.name} && echo ok', timeout=60)
-            if rc != 0:
-                hs.update(status='down', note=f'unreachable: {err.strip()[:160]}')
-                self.say(f'{h.name}: unreachable, skipped')
-                continue
-            if self.spec.get('sync') and not h.local:
-                files = list(self.spec['sync'])
-                flt = [f'--exclude={x}' for x in self.spec.get('sync_exclude') or []]
-                if self.spec.get('sync_delete'):
-                    flt.append('--delete')
-                rc, _, _ = h.sh(f'mkdir -p {h.dir}', timeout=60)
-                res = subprocess.run(['rsync', '-az', '--relative', '--timeout=60', *flt, *h.rsync_e(), *files,
-                                      h.rsync_target(h.dir + '/')], cwd=self.local_dir,
-                                     capture_output=True, text=True, timeout=600)
-                if res.returncode != 0:
-                    hs.update(status='down', note=f'sync failed: {res.stderr.strip()[:160]}')
-                    self.say(f'{h.name}: sync failed, skipped')
-                    continue
-            if check_ref is not None:
-                rc, out, _ = h.sh(f'cd {h.dir} && {self.spec["check"]}', timeout=300)
-                if out.strip() != check_ref:
-                    hs.update(status='down', note='check output differs from the local one')
-                    self.say(f'{h.name}: check mismatch, skipped')
-                    continue
-            hs.update(status='ready', note='')
+            if self.hs(h)['status'] != 'down':
+                self.prepare_host(h)
         self.save()
-        if not any(s['status'] == 'ready' for s in self.state['hosts'].values()):
+        if not any(self.hs(h)['status'] in ('ready', 'asleep') for h in self.hosts.values()):
             raise RuntimeError('no host is ready: ' + json.dumps(self.state['hosts']))
+
+    def regroup(self):
+        """Bring unreachable hosts back when they answer; wake sleeping ones when jobs wait for them."""
+        reprobe = int(self.spec.get('reprobe_s', 300))
+        queued = [j for j in self.state['jobs'] if j['status'] == 'queued']
+        for h in self.hosts.values():
+            hs = self.hs(h)
+            if hs['status'] == 'unreachable' and now() - hs['probed'] >= reprobe:
+                self.prepare_host(h)
+            elif hs['status'] == 'asleep':
+                mine = [j for j in queued if self.eligible(j, h)]
+                room = sum(max(0, o.slots - len(self.running_on(o.name))) for o in self.hosts.values()
+                           if self.hs(o)['status'] == 'ready' and any(self.eligible(j, o) for j in mine))
+                if len(mine) > room and now() - hs['woken'] >= int(self.spec.get('wake_every_s', 900)):
+                    hs['woken'] = now()
+                    self.say(f'{h.name}: waking ({len(mine)} jobs waiting for it)')
+                    try:
+                        subprocess.run(h.spec['wake'], capture_output=True, text=True, timeout=300)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        self.say(f'{h.name}: wake failed: {exc}')
+                    self.prepare_host(h)
+        self.save()
 
     # --- dispatch and polling -------------------------------------------
     def running_on(self, host):
-        return [j for j in self.state['jobs'] if j['status'] == 'running' and j['host'] == host]
+        return [j for j in self.state['jobs'] if j['status'] == 'running' and any(r['host'] == host for r in j['runs'])]
 
     def requeue(self, job, why):
         retries = int(self.spec.get('retries', 1))
@@ -252,72 +367,115 @@ class Farm:
             job.update(status='queued', host=None)
             self.say(f'job {job["id"]} requeued ({why})')
 
+    def launch(self, h, picks, extra=False):
+        script = ''.join(launch_script(h, self.name, j, self.spec) for j in picks)
+        rc, out, err = h.sh(script, timeout=120)
+        started = {int(ln.split()[1]) for ln in out.splitlines() if ln.startswith('WFARM-STARTED ')}
+        for j in picks:
+            if j['id'] not in started:
+                continue
+            j['runs'].append(dict(host=h.name, started=now()))
+            j.update(status='running', host=h.name, started=j['started'] or now(),
+                     attempts=j['attempts'] + (0 if extra else 1))
+            j['tried'].append(h.name)
+            j['log'] = (os.path.expanduser(f'{remote_run_dir(h, self.name)}/{j["id"]}.log') if h.local
+                        else str(self.dir / 'hosts' / h.name / f'{j["id"]}.log'))
+            if extra:
+                self.say(f'job {j["id"]}: extra run on {h.name} while its host is unreachable')
+        if rc != 0 and not started:
+            self.host_failed(h, f'launch failed: {err.strip()[:120]}')
+
     def dispatch(self):
-        queue = [j for j in self.state['jobs'] if j['status'] == 'queued']
-        if not queue:
-            return
+        ready = {n for n, st in self.state['hosts'].items() if st['status'] == 'ready' and not st['busy']}
+        orphan_s = int(self.spec.get('orphan_s', 900))
         for h in self.hosts.values():
-            if self.state['hosts'][h.name]['status'] != 'ready':
+            if h.name not in ready:
                 continue
             free = h.slots - len(self.running_on(h.name))
             if free <= 0:
                 continue
-            # A retried job goes to a host it has not tried, while one is ready.
-            ready = {n for n, st in self.state['hosts'].items() if st['status'] == 'ready'}
-            picks = [j for j in queue if j['status'] == 'queued'
-                     and (h.name not in j['tried'] or ready <= set(j['tried']))][:free]
-            if not picks:
+            # A retried job goes to a host it has not tried, while another eligible host is ready.
+            picks = []
+            for j in self.state['jobs']:
+                if len(picks) >= free:
+                    break
+                if j['status'] != 'queued' or not self.eligible(j, h):
+                    continue
+                others = {n for n in ready if self.eligible(j, self.hosts[n])}
+                if h.name not in j['tried'] or others <= set(j['tried']):
+                    picks.append(j)
+            if picks:
+                self.launch(h, picks)
                 continue
-            script = ''.join(launch_script(h, self.name, j, self.spec) for j in picks)
-            rc, out, err = h.sh(script, timeout=120)
-            started = {int(ln.split()[1]) for ln in out.splitlines() if ln.startswith('WFARM-STARTED ')}
-            for j in picks:
-                if j['id'] in started:
-                    j.update(status='running', host=h.name, started=now(), attempts=j['attempts'] + 1)
-                    j['tried'].append(h.name)
-                    j['log'] = (os.path.expanduser(f'{remote_run_dir(h, self.name)}/{j["id"]}.log') if h.local
-                                else str(self.dir / 'hosts' / h.name / f'{j["id"]}.log'))
-            if rc != 0 and not started:
-                self.host_failed(h, f'launch failed: {err.strip()[:120]}')
+            # Nothing queued for this host: run a second copy of a job whose only run sits on an
+            # unreachable host, so an offline machine does not hold the batch hostage.
+            # The first copy to finish counts.
+            extra = [j for j in self.state['jobs'] if j['status'] == 'running' and len(j['runs']) == 1
+                     and j['runs'][0]['host'] != h.name and self.stuck(j['runs'][0], ready, orphan_s)
+                     and self.eligible(j, h)][:free]
+            if extra:
+                self.launch(h, extra, extra=True)
         self.save()
 
+    def stuck(self, run, ready, orphan_s):
+        """A run is stuck when its host is unreachable, or busy for the owner, for long enough."""
+        hs = self.hs(run['host'])
+        if hs['status'] != 'ready':
+            return now() - (hs.get('lost_since') or now()) >= orphan_s
+        if hs['busy']:
+            return now() - hs['busy_since'] >= int(self.spec.get('busy_move_s', 120))
+        return False
+
     def host_failed(self, h, why):
-        hs = self.state['hosts'][h.name]
+        hs = self.hs(h)
         hs['fails'] += 1
         hs['note'] = why
-        if hs['fails'] >= int(self.spec.get('host_down_after', 10)):
-            hs['status'] = 'down'
-            self.say(f'{h.name}: down after {hs["fails"]} failed contacts; its running jobs go elsewhere')
-            for j in self.running_on(h.name):
-                self.requeue(j, f'{h.name} down')
+        if hs['fails'] >= int(self.spec.get('host_down_after', 10)) and hs['status'] == 'ready':
+            hs.update(status='unreachable', probed=now(), lost_since=now())
+            self.say(f'{h.name}: unreachable after {hs["fails"]} failed contacts; its jobs keep running there '
+                     f'and are collected when it answers again')
 
     def poll(self):
         for h in self.hosts.values():
-            jobs = self.running_on(h.name)
-            if not jobs:
+            hs = self.hs(h)
+            if hs['status'] != 'ready':
                 continue
-            rc, out, err = h.sh(poll_script(h, self.name, [j['id'] for j in jobs]), timeout=90)
+            jobs = self.running_on(h.name)
+            rc, out, err = h.sh(poll_script(h, self.name, [j['id'] for j in jobs], self.spec.get('busy_check', '')),
+                                timeout=90)
             if 'WFARM-POLLED' not in out:
                 self.host_failed(h, f'poll failed: {err.strip()[:120]}')
                 continue
-            self.state['hosts'][h.name]['fails'] = 0
+            hs['fails'] = 0
+            busy = next((ln[5:].strip() for ln in out.splitlines() if ln.startswith('BUSY ')), '')
+            if busy != hs['busy']:
+                self.say(f'{h.name}: busy ({busy}); new jobs go elsewhere' if busy else f'{h.name}: free again')
+                hs.update(busy=busy, busy_since=now())
             by_id = {j['id']: j for j in jobs}
             for ln in out.splitlines():
                 parts = ln.split()
                 if len(parts) < 2 or parts[0] not in ('D', 'R', 'L') or not parts[1].isdigit():
                     continue
                 job = by_id.get(int(parts[1]))
-                if not job:
+                if not job or parts[0] == 'R' or job['status'] != 'running':
                     continue
-                if parts[0] == 'D':
-                    code = int(parts[2]) if len(parts) > 2 and parts[2].lstrip('-').isdigit() else -1
+                job['runs'] = [r for r in job['runs'] if r['host'] != h.name]
+                code = (int(parts[2]) if parts[0] == 'D' and len(parts) > 2 and parts[2].lstrip('-').isdigit()
+                        else -1)
+                if parts[0] == 'D' and code == 0:
+                    for r in job['runs']:  # the other copy lost the race
+                        self.hs(r['host'])['to_kill'].append(job['id'])
+                        self.hs(r['host'])['losers'] = True
+                        self.say(f'job {job["id"]}: done on {h.name}; stopping its copy on {r["host"]}')
+                    job.update(status='done', rc=0, host=h.name, ended=now(), runs=[])
+                    hs['unpulled'] += 1
+                elif not job['runs']:
                     job['rc'] = code
-                    if code == 0:
-                        job.update(status='done', ended=now())
-                    else:
-                        self.requeue(job, f'exit {code} on {h.name}')
-                elif parts[0] == 'L':
-                    self.requeue(job, f'lost on {h.name}')
+                    self.requeue(job, f'exit {code} on {h.name}' if parts[0] == 'D' else f'lost on {h.name}')
+            if hs['to_kill']:
+                rc, out, _ = h.sh(kill_script(h, self.name, hs['to_kill']), timeout=60)
+                if 'WFARM-KILLED' in out:
+                    hs['to_kill'] = []
         self.save()
 
     def finished(self):
@@ -325,35 +483,65 @@ class Farm:
 
     def loop(self):
         poll_s = max(5, int(self.spec.get('poll_s', 30)))
+        pull_every = int(self.spec.get('pull_every_s', 900))
+        last_pull = now()
         self.prepare()
         while not self.finished():
             if offline():
                 time.sleep(poll_s)
                 continue
+            self.regroup()
             self.dispatch()
             time.sleep(poll_s)
             self.poll()
-            if not any(s['status'] == 'ready' for s in self.state['hosts'].values()):
-                self.say('every host is down; stopping with the queue unfinished')
+            if now() - last_pull >= pull_every:
+                self.pull(only_new=True)
+                last_pull = now()
+            if all(self.hs(h)['status'] == 'down' for h in self.hosts.values()):
+                self.say('every host failed its check; stopping with the queue unfinished')
                 break
+        # Hosts that were away at the end may still run losing copies or hold results:
+        # wait a while for them (linger_s), then leave the rest to `wfarm pull`.
+        until = now() + int(self.spec.get('linger_s', 600))
+        while now() < until and any(self.hs(h)['status'] == 'unreachable' and (self.hs(h)['to_kill'] or self.hs(h)['unpulled'])
+                                    for h in self.hosts.values()):
+            time.sleep(poll_s)
+            if not offline():
+                self.regroup()
         self.pull()
         self.state['finished'] = now()
         self.save()
         self.say('finished: ' + json.dumps(summary(self.state)))
 
     # --- collection -------------------------------------------------------
-    def pull(self):
+    def pull(self, only_new=False):
+        """Copy logs and outputs back; a host that is unreachable now keeps them for `wfarm pull`."""
         pats = list(self.spec.get('pull') or [])
-        for h in self.hosts.values():
-            if h.local or self.state['hosts'][h.name]['status'] == 'new':
+        # A host that ran a losing copy may hold its partial outputs: pull it last, without overwriting.
+        for h in sorted(self.hosts.values(), key=lambda h: self.hs(h)['losers']):
+            hs = self.hs(h)
+            if h.local or hs['status'] in ('new', 'asleep', 'down'):
                 continue
+            if only_new and not hs['unpulled']:
+                continue
+            if hs['status'] != 'ready' and not self.prepare_host(h):
+                if hs['unpulled']:
+                    hs['note'] = f'{hs["unpulled"]} finished job(s) not copied back yet; run `wfarm pull` later'
+                continue
+            if hs['to_kill']:
+                _, out, _ = h.sh(kill_script(h, self.name, hs['to_kill']), timeout=60)
+                if 'WFARM-KILLED' in out:
+                    hs['to_kill'] = []
             dest = self.dir / 'hosts' / h.name
             dest.mkdir(parents=True, exist_ok=True)
             steps = [(['--include=*.log', '--include=*.rc', '--exclude=*'],
                       h.rsync_target(remote_run_dir(h, self.name) + '/'), str(dest) + '/')]
             if pats:
                 inc = ['--include=*/'] + [f'--include={p}' for p in pats] + ['--exclude=*', '--prune-empty-dirs']
+                if hs['losers']:
+                    inc.insert(0, '--ignore-existing')
                 steps.append((inc, h.rsync_target(h.dir + '/'), str(self.local_dir) + '/'))
+            ok = True
             for flt, src, dst in steps:
                 for attempt in range(5):
                     res = subprocess.run(['rsync', '-az', '--partial', '--timeout=60', *h.rsync_e(), *flt, src, dst],
@@ -362,8 +550,12 @@ class Farm:
                         break
                     time.sleep(10)
                 else:
+                    ok = False
                     self.say(f'{h.name}: pull failed: {res.stderr.strip()[:200]}')
-                    self.state['hosts'][h.name]['note'] = 'pull failed; run `wfarm pull`'
+                    hs['note'] = 'pull failed; run `wfarm pull`'
+            if ok:
+                hs['unpulled'] = 0
+        self.save()
 
 
 def summary(state, run_dir=None):
@@ -382,7 +574,14 @@ def summary(state, run_dir=None):
         ph['status'] = hs['status']
         if hs.get('note'):
             ph['note'] = hs['note']
-        ph['running'] = sum(1 for j in jobs if j['status'] == 'running' and j['host'] == name)
+        ph['running'] = sum(1 for j in jobs if j['status'] == 'running'
+                            and any(r['host'] == name for r in j.get('runs') or [dict(host=j['host'])]))
+        if hs.get('unpulled'):
+            ph['not_copied_back'] = hs['unpulled']
+        if hs.get('to_kill'):
+            ph['copies_to_stop'] = hs['to_kill']
+        if hs.get('busy'):
+            ph['busy'] = hs['busy']
     failed = []
     for j in jobs:
         if j['status'] != 'failed' or len(failed) >= 5:
