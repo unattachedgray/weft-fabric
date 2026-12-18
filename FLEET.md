@@ -482,7 +482,8 @@ The 90% rule:
   while the package is over that limit. Other machines have no enforcement yet: check `sensors` or
   `/sys/class/hwmon/*/temp*_input` during long runs, and back off at the limit.
 - **GPU:** draw at most 90% of the card's default power limit. sd is set to
-  250 W. venge's 4090 is still at its 450 W default (target: 405 W, which needs sudo on venge).
+  250 W. venge's 4090 is capped at
+  405 W by gpu-power-cap.service (at boot and after sleep).
 
 Never launch batch work as a bare `setsid nohup` over ssh on venge. That puts it in the ssh
 session's scope, where neither the governor nor `hostlease quiet` can see it. On
