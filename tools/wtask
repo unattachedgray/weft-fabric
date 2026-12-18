@@ -25,6 +25,15 @@ instead of only on the owner host.
 Owner host resolution, first hit wins:
   $WEFT_OWNER_HOST  ->  ~/.config/agents/owner-host  ->  "venge"
 The value must be an ssh config alias, not a command.
+
+WHEN THE OWNER HOST DOES NOT ANSWER (network off, asleep), since 2026-12-18:
+  * wnote, and wtask add/start/block/done/abandon/reopen, go to a local outbox
+    (~/.local/state/weft/outbox) and are sent, in order, by the next call that reaches
+    the owner host (or `wtask outbox flush`). `wtask outbox` lists what waits.
+  * wrecall and wtask brief/list answer from a copy, marked as one: first the standby
+    host's full copy over ssh ($WEFT_STANDBY_HOST, ~/.config/agents/standby-host, "sd"),
+    then this machine's own copy of the `default` workspace. `wreplica` on the owner
+    host keeps both copies fresh. A full (model) wrecall falls back to --brief.
 """
 from __future__ import annotations
 
@@ -40,7 +49,12 @@ TOOLS = ("wtask", "wnote", "wrecall")
 NAME = Path(sys.argv[0]).name if Path(sys.argv[0]).name in TOOLS else "wtask"
 LOCAL = Path.home() / "dev" / "weft" / "scripts" / "weft" / NAME
 REMOTE = f"~/dev/weft/scripts/weft/{NAME}"
-ALIAS = re.compile(r"^[A-Za-z0-9._-]+$")
+ALIAS = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]*$")
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+OUTBOX = STATE / "weft" / "outbox"
+REPLICA = Path.home() / ".local/share/weft/replica"
+STANDBY_DIR = "~/.local/share/weft/standby"
+WRITES = {"add", "start", "block", "done", "abandon", "reopen"}
 
 
 def owner_host() -> str:
@@ -128,24 +142,212 @@ def main(argv: list[str]) -> int:
     if not shutil.which("ssh"):
         print(f"{NAME}: no local weft repo and no ssh to reach the owner host", file=sys.stderr)
         return 2
+    if NAME == "wtask" and argv[:1] == ["outbox"]:
+        return outbox_cmd(host, argv[1:])
 
-    # Quote each argument for the remote shell; never interpolate raw.
-    from shlex import quote
-    remote_cmd = " ".join([REMOTE, *(quote(a) for a in argv)])
+    if not offline():
+        if list(OUTBOX.glob("*.json")) and flush(host) is False:
+            print(f"{NAME}: could not reach owner host '{host}'.", file=sys.stderr)
+            return fallback(argv)
+        # stdin passes straight through ssh; ssh reads none of it when it cannot connect,
+        # so a piped wnote body is still there for the outbox.
+        rc = run_remote(host, NAME, argv, None)
+        if rc != 255:
+            return rc
+        print(f"{NAME}: could not reach owner host '{host}'.", file=sys.stderr)
+    return fallback(argv)
+
+
+def piped_stdin() -> bytes | None:
+    """A body piped in or redirected from a file; never block on a terminal or an idle descriptor."""
+    import stat
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError):
+        return None
+    if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+        return sys.stdin.buffer.read()
+    return None
+
+
+def offline() -> bool:
+    """clim's verdict on machines that have it: no outside attempts while the network is off."""
+    try:
+        return bool(json.loads((STATE / "clim/quota.json").read_text()).get("offline_since"))
+    except (OSError, ValueError):
+        return False
+
+
+def ssh_cmd(host: str, remote_cmd: str) -> list[str]:
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_cmd]
     # Codex's sandbox shows /etc/ssh/ssh_config.d/* with a foreign owner and ssh
     # refuses to start at all (measured 2026-10-13). Probe once with stdin closed;
     # only that exact refusal switches to the user config alone.
     user_config = Path.home() / ".ssh" / "config"
-    probe = subprocess.run([*cmd[:-2], "-G", host], capture_output=True, text=True)
+    probe = subprocess.run([*cmd[:-2], "-G", host], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if "Bad owner or permissions on /etc/ssh/" in probe.stderr and user_config.is_file():
         cmd[1:1] = ["-F", str(user_config)]
-    result = subprocess.run(cmd)
-    if result.returncode == 255:
-        print(f"{NAME}: could not reach owner host '{host}'. Its state lives "
-              f"there; set $WEFT_OWNER_HOST or ~/.config/agents/owner-host if that is wrong.",
+    return cmd
+
+
+def run_remote(host: str, name: str, argv: list[str], stdin_data: bytes | None, quiet: bool = False) -> int:
+    from shlex import quote
+    remote_cmd = " ".join([f"~/dev/weft/scripts/weft/{name}", *(quote(a) for a in argv)])
+    out = subprocess.DEVNULL if quiet else None
+    if stdin_data is None:
+        return subprocess.run(ssh_cmd(host, remote_cmd), stdin=subprocess.DEVNULL if quiet else None,
+                              stdout=out, stderr=out).returncode
+    return subprocess.run(ssh_cmd(host, remote_cmd), input=stdin_data, stdout=out, stderr=out).returncode
+
+
+# --- outbox: writes made while the owner host is away -----------------------
+def is_write(argv: list[str]) -> bool:
+    if NAME == "wnote":
+        return True
+    return NAME == "wtask" and bool(argv) and argv[0] in WRITES
+
+
+def queue(argv: list[str], stdin_data: bytes | None) -> int:
+    import base64
+    import time
+    import uuid
+    OUTBOX.mkdir(parents=True, exist_ok=True)
+    os.chmod(OUTBOX, 0o700)
+    item = {"tool": NAME, "argv": argv, "queued_at": int(time.time()),
+            "stdin_b64": base64.b64encode(stdin_data).decode() if stdin_data is not None else None}
+    path = OUTBOX / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(item))
+    tmp.replace(path)
+    print(f"{NAME}: owner host unreachable; queued in {path} and sent when it answers "
+          f"(`wtask outbox` lists the queue).", file=sys.stderr)
+    return 0
+
+
+def flush(host: str) -> bool | None:
+    """Send queued writes in order. True: all sent. False: owner host down. None: an item was refused."""
+    import base64
+    for path in sorted(OUTBOX.glob("*.json")):
+        try:
+            item = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        data = base64.b64decode(item["stdin_b64"]) if item.get("stdin_b64") is not None else None
+        rc = run_remote(host, item["tool"], item["argv"], data, quiet=True)
+        if rc == 255:
+            return False
+        if rc != 0:
+            bad = OUTBOX / "refused"
+            bad.mkdir(exist_ok=True)
+            path.replace(bad / path.name)
+            print(f"{NAME}: the owner host refused a queued {item['tool']} (exit {rc}); kept in {bad}",
+                  file=sys.stderr)
+            continue
+        path.unlink()
+        print(f"{NAME}: sent queued {item['tool']} {' '.join(item['argv'])[:80]}", file=sys.stderr)
+    return True
+
+
+def outbox_cmd(host: str, args: list[str]) -> int:
+    if args[:1] == ["flush"]:
+        if offline():
+            print("offline (clim); nothing sent", file=sys.stderr)
+            return 1
+        return 0 if flush(host) else 1
+    items = sorted(OUTBOX.glob("*.json"))
+    for path in items:
+        item = json.loads(path.read_text())
+        print(f"{path.name}  {item['tool']} {' '.join(item['argv'])[:100]}")
+    print(f"{len(items)} queued" + (f"; {len(list((OUTBOX / 'refused').glob('*.json')))} refused"
+                                    if (OUTBOX / "refused").is_dir() else ""))
+    return 0
+
+
+# --- reads from a copy --------------------------------------------------------
+def standby_host() -> str:
+    env = os.environ.get("WEFT_STANDBY_HOST", "").strip()
+    if env:
+        return env
+    try:
+        return (Path.home() / ".config/agents/standby-host").read_text().strip() or "sd"
+    except OSError:
+        return "sd"
+
+
+def copy_age(stamp: Path | str, text: str | None = None) -> str:
+    import time
+    try:
+        at = json.loads(text if text is not None else Path(stamp).read_text())["copied_at"]
+        return f"copy from {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "copy of unknown age"
+
+
+def fallback(argv: list[str]) -> int:
+    if is_write(argv):
+        return queue(argv, piped_stdin() if NAME == "wnote" else None)
+    if NAME == "wrecall":
+        flags = [a for a in argv if a.startswith("--")]
+        words = [a for a in argv if not a.startswith("--")]
+        if "--brief" not in flags:
+            print("wrecall: owner host unreachable; answering with --brief (no model) from a copy.",
+                  file=sys.stderr)
+        ws = "me" if "--me" in flags else "default"
+        return brief_from_copy(ws, words)
+    if NAME == "wtask" and (not argv or argv[0] in ("brief", "list")):
+        return tasks_from_copy(argv[0] if argv else "brief")
+    print(f"{NAME}: owner host unreachable and `{' '.join(argv[:1])}` needs it.", file=sys.stderr)
+    return 255
+
+
+def standby_run(script: str) -> tuple[int, str]:
+    host = standby_host()
+    if not ALIAS.fullmatch(host) or host == owner_host():
+        return 255, ""
+    res = subprocess.run(ssh_cmd(host, "bash -s"), input=script, capture_output=True, text=True)
+    return res.returncode, res.stdout
+
+
+def brief_from_copy(ws: str, words: list[str]) -> int:
+    from shlex import quote
+    q = " ".join(quote(w) for w in words)
+    rc, out = standby_run(f"cd {STANDBY_DIR} 2>/dev/null || exit 255; cat copied.json; echo ---; "
+                          f"WEFTBASE_ROOT=$PWD/weftbase WEFTBASE_WS={ws} python3 wrecall-brief.py {q}")
+    if rc != 255 and "---" in out:
+        stamp, _, body = out.partition("---\n")
+        print(f"[standby {standby_host()}, {copy_age('', stamp)}]")
+        print(body, end="")
+        return rc
+    if ws != "default":
+        print("wrecall: the personal workspace is only on the owner host and the standby; neither answers.",
               file=sys.stderr)
-    return result.returncode
+        return 255
+    script = REPLICA / "wrecall-brief.py"
+    if not script.is_file():
+        print("wrecall: no local copy here yet (wreplica on the owner host makes it).", file=sys.stderr)
+        return 255
+    print(f"[local {copy_age(REPLICA / 'copied.json')}]", flush=True)
+    env = dict(os.environ, WEFTBASE_ROOT=str(REPLICA / "weftbase"), WEFTBASE_WS="default")
+    return subprocess.run([sys.executable, str(script), *words], env=env).returncode
+
+
+def tasks_from_copy(command: str) -> int:
+    rc, out = standby_run(f"cd {STANDBY_DIR} 2>/dev/null || exit 255; cat copied.json; echo ---; cat tasks.json")
+    label, data = "", None
+    if rc == 0 and "---" in out:
+        stamp, _, body = out.partition("---\n")
+        label, data = f"standby {standby_host()}, {copy_age('', stamp)}", body
+    elif (REPLICA / "tasks.json").is_file():
+        label, data = f"local {copy_age(REPLICA / 'copied.json')}", (REPLICA / "tasks.json").read_text()
+    if data is None:
+        print("wtask: owner host unreachable and no copy of the task list here.", file=sys.stderr)
+        return 255
+    tasks = json.loads(data).get("tasks", [])
+    shown = [t for t in tasks if t.get("status") in {"open", "in_progress", "blocked"}] if command == "brief" else tasks
+    print(f"WEFT_TASKS {len(shown)} active ({label}; read-only while the owner host is away)")
+    for t in shown[:5 if command == "brief" else None]:
+        print(f"- [{t.get('priority')}/{t.get('execution', 'recommend')}] {t['id']}: {t['title']} ({t['status']})")
+    return 0
 
 
 if __name__ == "__main__":

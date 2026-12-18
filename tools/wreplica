@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""wreplica: keep copies of the owner host's weft state on other machines.
+
+Runs on the owner host only (the one with ~/.hermes/weftbase), from a timer.
+
+  wreplica tick          push copies now; make an encrypted backup when the last is >20 h old
+  wreplica push          copy the vault to the standby and the leaves
+  wreplica backup        encrypted backup now, copied to every "backup_to" machine
+  wreplica init-key      make the backup key (needs a real terminal: you choose its passphrase)
+  wreplica restore FILE DIR   decrypt a backup into DIR (asks the passphrase; never touches live state)
+  wreplica status        JSON: last push and backup per machine
+
+Three kinds of copy, from ~/.config/weft/replica.json:
+  standby   (one machine, "sd"): the whole vault with its git history, tasks.json and the
+            fleet registry, plain, in ~/.local/share/weft/standby (mode 0700). It can take
+            over as the hub later.
+  leaves    the `default` workspace only (what their read-only vault token reads already)
+            and tasks.json, in ~/.local/share/weft/replica, so `wrecall --brief` and
+            `wtask brief` answer from the local copy when the owner host is unreachable.
+            The personal `me` workspace never goes to a leaf.
+  backups   one tar of the vault, the wsecret store, tasks, the fleet registry and the
+            agent notes, encrypted with gpg to the backup key's public half. The secret
+            half is protected by a passphrase only the owner knows; its encrypted file
+            travels with the backups, so losing the owner host does not lose the key.
+
+Everything runs over the owner host's own outbound ssh; nothing is installed on the other
+machines and nothing there runs as root. A machine that does not answer (asleep, off) is
+skipped, never woken. While clim reports this machine offline, nothing is attempted.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+VAULT = Path(os.environ.get("WEFTBASE_DIR", HOME / ".hermes" / "weftbase"))
+TASKS = HOME / ".local/share/weft/tasks.json"
+REGISTRY = HOME / ".config/weft/vault-machines.json"
+SECRETS = HOME / ".config/weft/secrets"
+AGENT_NOTES = HOME / ".config/agents"
+BRIEF = HOME / "dev/weft/scripts/weft/wrecall-brief.py"
+CONFIG = HOME / ".config/weft/replica.json"
+GNUPG = HOME / ".config/weft/backup-gnupg"
+PUBKEY = HOME / ".config/weft/backup-key.pub.asc"
+SECKEY = HOME / ".config/weft/backup-key.sec.asc"
+STATE_DIR = HOME / ".local/state/weft-replica"
+LOCAL_BACKUPS = HOME / ".local/share/weft/backups"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+       "-o", "ServerAliveCountMax=3"]
+DEFAULT_CONFIG = {"standby": "sd", "leaves": ["work", "alienware", "t430", "surface1"],
+                  "backup_to": ["sd", "macbook"], "keep": 14, "backup_every_h": 20}
+UID = "weft backup <weft-backup@localhost>"
+
+
+def config() -> dict:
+    if not CONFIG.is_file():
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(DEFAULT_CONFIG, indent=1) + "\n")
+    return {**DEFAULT_CONFIG, **json.loads(CONFIG.read_text())}
+
+
+def offline() -> bool:
+    try:
+        return bool(json.loads((HOME / ".local/state/clim/quota.json").read_text()).get("offline_since"))
+    except (OSError, ValueError):
+        return False
+
+
+def load_state() -> dict:
+    try:
+        return json.loads((STATE_DIR / "state.json").read_text())
+    except (OSError, ValueError):
+        return {"hosts": {}, "last_backup": 0}
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / "state.json.tmp"
+    tmp.write_text(json.dumps(state, indent=1) + "\n")
+    tmp.replace(STATE_DIR / "state.json")
+
+
+def log(msg: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    with open(STATE_DIR / "replica.log", "a") as f:
+        f.write(line + "\n")
+    print(line, file=sys.stderr)
+
+
+def remote(host: str, script: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run([*SSH, host, "bash -s"], input=script, capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def rsync(host: str, srcs: list[str], dest: str, extra: list[str] = ()) -> subprocess.CompletedProcess:
+    return subprocess.run(["rsync", "-a", "--timeout=60", "-e", " ".join(SSH), *extra, *srcs, f"{host}:{dest}"],
+                          capture_output=True, text=True, timeout=3600)
+
+
+def reachable(host: str) -> bool:
+    try:
+        return remote(host, "echo ok", timeout=30).stdout.strip() == "ok"
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def push_one(host: str, role: str) -> str:
+    """Copy one machine's share; returns '' on success or the reason it was skipped."""
+    if not reachable(host):
+        return "unreachable"
+    if role == "standby":
+        dest = ".local/share/weft/standby"
+        r = remote(host, f"mkdir -p {dest}/weftbase && chmod 700 {dest} && echo ok")
+        if r.stdout.strip() != "ok":
+            return f"mkdir failed: {r.stderr.strip()[:120]}"
+        steps = [([str(VAULT) + "/"], f"{dest}/weftbase/", ["--delete", "--exclude=.obsidian/"]),
+                 ([str(p) for p in (TASKS, REGISTRY, BRIEF) if p.is_file()], f"{dest}/", [])]
+    else:
+        dest = ".local/share/weft/replica"
+        r = remote(host, f"mkdir -p {dest}/weftbase/default && chmod 700 {dest} && echo ok")
+        if r.stdout.strip() != "ok":
+            return f"mkdir failed: {r.stderr.strip()[:120]}"
+        steps = [([str(VAULT / "default") + "/"], f"{dest}/weftbase/default/", ["--delete", "--exclude=.*"]),
+                 ([str(p) for p in (TASKS, BRIEF) if p.is_file()], f"{dest}/", [])]
+    for srcs, d, extra in steps:
+        res = rsync(host, srcs, d, extra)
+        if res.returncode != 0:
+            return f"rsync failed: {res.stderr.strip()[:160]}"
+    stamp = json.dumps({"copied_at": int(time.time()), "from": os.uname().nodename, "role": role})
+    remote(host, f"printf '%s\\n' {json.dumps(stamp)} > {dest}/copied.json")
+    return ""
+
+
+def push(state: dict) -> None:
+    cfg = config()
+    targets = [(cfg["standby"], "standby")] if cfg.get("standby") else []
+    targets += [(h, "leaf") for h in cfg.get("leaves", []) if h != cfg.get("standby")]
+    for host, role in targets:
+        hs = state["hosts"].setdefault(host, {})
+        try:
+            why = push_one(host, role)
+        except subprocess.TimeoutExpired:
+            why = "timeout"
+        if why:
+            hs["push_skipped"] = why
+            log(f"push {host} ({role}): skipped, {why}")
+        else:
+            hs.update(role=role, pushed=int(time.time()), push_skipped="")
+            log(f"push {host} ({role}): ok")
+
+
+def gpg(*args: str, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(["gpg", "--homedir", str(GNUPG), *args], **kw)
+
+
+def fingerprint() -> str:
+    res = gpg("--batch", "--with-colons", "--list-keys", UID, capture_output=True, text=True)
+    fprs = [ln.split(":")[9] for ln in res.stdout.splitlines() if ln.startswith("fpr:")]
+    return fprs[0] if fprs else ""
+
+
+def backup(state: dict) -> None:
+    fpr = fingerprint()
+    if not fpr:
+        log("backup: no backup key yet; run `wreplica init-key` in a terminal")
+        return
+    cfg = config()
+    LOCAL_BACKUPS.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("weft-%Y%m%d-%H%M%S.tar.gz.gpg")
+    out = LOCAL_BACKUPS / name
+    parts = [p for p in (VAULT, SECRETS, TASKS, REGISTRY, AGENT_NOTES) if p.exists()]
+    tar = subprocess.Popen(["tar", "czf", "-", "-C", str(HOME), *[str(p.relative_to(HOME)) for p in parts]],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    enc = gpg("--batch", "--yes", "--trust-model", "always", "-r", fpr, "-e", "-o", str(out) + ".tmp",
+              stdin=tar.stdout, capture_output=True, text=True)
+    tar.stdout.close()
+    if tar.wait() not in (0, 1) or enc.returncode != 0:  # tar 1 = a file changed while read
+        Path(str(out) + ".tmp").unlink(missing_ok=True)
+        log(f"backup: failed ({enc.stderr.strip()[:200]})")
+        return
+    Path(str(out) + ".tmp").replace(out)
+    out.chmod(0o600)
+    keep = int(cfg.get("keep", 14))
+    for old in sorted(LOCAL_BACKUPS.glob("weft-*.tar.gz.gpg"))[:-keep]:
+        old.unlink()
+    state["last_backup"] = int(time.time())
+    log(f"backup: {name} ({out.stat().st_size // 1024} KiB)")
+    for host in cfg.get("backup_to", []):
+        hs = state["hosts"].setdefault(host, {})
+        try:
+            ok = reachable(host) and remote(host, "mkdir -p .local/share/weft/backups && chmod 700 "
+                                                  ".local/share/weft/backups && echo ok").stdout.strip() == "ok"
+            res = rsync(host, [str(out), str(SECKEY), str(PUBKEY)], ".local/share/weft/backups/",
+                        ["--chmod=F600"]) if ok else None
+        except subprocess.TimeoutExpired:
+            ok, res = False, None
+        if not ok or res.returncode != 0:
+            hs["backup_skipped"] = "unreachable" if not ok else res.stderr.strip()[:160]
+            log(f"backup copy {host}: skipped, {hs['backup_skipped']}")
+            continue
+        # The same rotation there: newest `keep` backups stay.
+        remote(host, f"cd .local/share/weft/backups && ls -1 weft-*.tar.gz.gpg | sort | head -n -{keep} | "
+                     "xargs -r rm -f --")
+        hs.update(backup=name, backed_up=int(time.time()), backup_skipped="")
+        log(f"backup copy {host}: ok")
+
+
+def init_key() -> int:
+    if not sys.stdin.isatty():
+        print("wreplica init-key needs a real terminal: gpg asks you for the passphrase.", file=sys.stderr)
+        return 2
+    if fingerprint():
+        print("The backup key exists already:", fingerprint())
+        return 0
+    GNUPG.mkdir(parents=True, exist_ok=True)
+    GNUPG.chmod(0o700)
+    print("Choose a passphrase you will remember. Without it no backup can be read, by design.\n"
+          "Keep it outside these machines (your password manager, or on paper).\n")
+    res = gpg("--quick-generate-key", UID, "ed25519", "cert,sign", "never")
+    if res.returncode != 0:
+        return res.returncode
+    fpr = fingerprint()
+    gpg("--batch", "--quick-add-key", fpr, "cv25519", "encr", "never")
+    with open(PUBKEY, "w") as f:
+        gpg("--armor", "--export", fpr, stdout=f)
+    with open(SECKEY, "w") as f:  # still protected by the passphrase
+        gpg("--armor", "--export-secret-keys", fpr, stdout=f)
+    SECKEY.chmod(0o600)
+    print(f"\nBackup key {fpr} made. The first backup runs now.")
+    state = load_state()
+    backup(state)
+    save_state(state)
+    return 0
+
+
+def restore(src: str, dest: str) -> int:
+    d = Path(dest).expanduser()
+    if d.exists() and any(d.iterdir()):
+        print(f"{d} is not empty; restore into a new folder and copy back what you need.", file=sys.stderr)
+        return 2
+    d.mkdir(parents=True, exist_ok=True)
+    home = GNUPG
+    if not fingerprint() and SECKEY.is_file():  # a machine with only the copied key file
+        home = Path(tempfile.mkdtemp(prefix="wreplica-gnupg-"))
+        subprocess.run(["gpg", "--homedir", str(home), "--import", str(SECKEY)], check=True)
+    dec = subprocess.Popen(["gpg", "--homedir", str(home), "-d", src], stdout=subprocess.PIPE)
+    tar = subprocess.run(["tar", "xzf", "-", "-C", str(d)], stdin=dec.stdout)
+    dec.stdout.close()
+    rc = dec.wait() or tar.returncode
+    if home != GNUPG:
+        shutil.rmtree(home, ignore_errors=True)
+    print(f"restored into {d}" if rc == 0 else "restore failed")
+    return rc
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    if cmd == "init-key":
+        return init_key()
+    if cmd == "restore" and len(argv) == 3:
+        return restore(argv[1], argv[2])
+    state = load_state()
+    if cmd == "status":
+        print(json.dumps({**state, "key": fingerprint() or None, "config": config()}, indent=1))
+        return 0
+    if not VAULT.is_dir():
+        print("wreplica runs on the owner host (no vault here).", file=sys.stderr)
+        return 2
+    if offline():
+        log(f"{cmd}: this machine is offline (clim); nothing attempted")
+        return 0
+    if cmd in ("push", "tick"):
+        push(state)
+    if cmd == "backup" or (cmd == "tick" and time.time() - state.get("last_backup", 0)
+                           >= config()["backup_every_h"] * 3600):
+        backup(state)
+    save_state(state)
+    return 0 if cmd in ("push", "tick", "backup") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

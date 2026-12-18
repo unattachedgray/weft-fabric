@@ -95,7 +95,12 @@ tools/            symlinked into ~/.local/bin by agentsync
   wtask           shared task list; runs locally if the weft repo is here,
                   otherwise over ssh to the owner host
   wnote, wrecall  symlinks to wtask (it dispatches on its invoked name): bank
-                  to / recall from the vault wiki with the same local-else-ssh rule
+                  to / recall from the vault wiki with the same local-else-ssh rule.
+                  When the owner host does not answer, writes wait in a local outbox
+                  (`wtask outbox`) and reads come from a copy (standby, then local)
+  wreplica        owner host only, timer weft-replica.timer: copies the vault to the
+                  standby (sd, whole vault) and the leaves (`default` only); daily
+                  gpg-encrypted backup to sd and the MacBook (`wreplica init-key` first)
   wmachine        enrol a whole machine from the owner host
   hw-recorder     hardware crash flight recorder; `hw-recorder install` adds its user service
   core-verify     deterministic per-CPU check for silent arithmetic corruption

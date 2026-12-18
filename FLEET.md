@@ -48,7 +48,7 @@ principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)
 cli-targets.json              every CLI's paths and optional instructions_source, as DATA
-tools/                        wsecret, wtask, wmachine, wfleet, wptc (wptc-mcp), wamm (wamm-mcp), updateall, hw-recorder, core-verify, wfarm, hostlease
+tools/                        wsecret, wtask, wreplica, wmachine, wfleet, wptc (wptc-mcp), wamm (wamm-mcp), updateall, hw-recorder, core-verify, wfarm, hostlease
 scripts/agentsync             the convergence command
 scripts/amm-mcp               wires wamm-mcp into each detected CLI's MCP config on AMM client machines (`~/.config/amm/client.json`)
 scripts/ptc-mcp               wires wptc-mcp into each detected CLI's MCP config (enabled by default)
@@ -72,6 +72,9 @@ install.sh                    one-command bootstrap for a brand-new machine
 ~/.config/agents/trust-github        opt-in: GitHub accounts whose ssh keys may reach here
 ~/.config/agents/cursor-roots        opt-in: extra trees to install Cursor rules into
 ~/.config/agents/owner-host          which host `wtask` tunnels to (default: venge)
+~/.config/agents/standby-host        where `wtask`/`wrecall` read a copy when the owner host is away (default: sd)
+~/.local/state/weft/outbox/          wnote and wtask writes queued while the owner host is away
+~/.local/share/weft/replica/         this leaf's copy of the `default` vault workspace and tasks (written by wreplica)
 ~/.local/bin/w*                      symlinks to tools/ in the repo
 ~/.config/systemd/user/weft-fabric-sync.*   the hourly timer (Linux)
 ~/Library/LaunchAgents/me.unattached.weft-fabric-sync.plist   the hourly LaunchAgent (macOS)
@@ -251,7 +254,8 @@ Symlinked into `~/.local/bin` by `agentsync`.
 | `wremote` | any member | behind `wagent mesh / wake / run / update / vault-heal` (see *Doing things remotely* below) |
 | `wsecret` | any machine | scoped secret registrar; hidden prompt, mode-0600 scope files, `wsecret run <scope> -- cmd` injects one scope into one child |
 | `wtask` | any machine | shared task list. Runs locally if the weft repo is present, else tunnels to the owner host over ssh |
-| `wnote`, `wrecall` | any machine | bank to / recall from the vault wiki. Symlinks to `wtask`, which dispatches on its invoked name: same local-else-ssh rule, stdin passes through. Leaf **writes** ride the SSH trust, not the leaf's read-only vault token (owner decision, 2026-09-17) |
+| `wnote`, `wrecall` | any machine | bank to / recall from the vault wiki. Symlinks to `wtask`, which dispatches on its invoked name: same local-else-ssh rule, stdin passes through. Leaf **writes** ride the SSH trust, not the leaf's read-only vault token (owner decision, 2026-09-17). When the owner host does not answer (or clim reports this machine offline), writes go to the outbox and are sent in order by the next call that reaches it (`wtask outbox [flush]`); `wrecall` and `wtask brief/list` answer from the standby's copy over ssh, then the local copy, labelled with its age; a full wrecall falls back to `--brief` |
+| `wreplica` | owner host | `weft-replica.timer` every 30 min: `wreplica tick` rsyncs the whole vault (with git history), tasks and the fleet registry to the standby (`~/.local/share/weft/standby` on sd, 0700) and the `default` workspace plus tasks to each leaf (`~/.local/share/weft/replica`; never `me`). Daily it tars the vault, the wsecret store, tasks, the registry and `~/.config/agents`, encrypts it with gpg to the backup key (`wreplica init-key` in a terminal; the passphrase is the owner's alone) and copies it, with the passphrase-protected key file, to sd and the MacBook (`~/.local/share/weft/backups`, newest 14). Machines that do not answer are skipped, never woken; nothing runs on them as root. `wreplica restore FILE DIR` decrypts into an empty folder. Config `~/.config/weft/replica.json`, log `~/.local/state/weft-replica/` |
 | `wmachine` | **owner host** | enrol / check / discover machines |
 | `wfleet` | owner host, or any mesh member | `wfleet status` — who is converged; `wfleet sync` — converge everyone. A leaf reads the member list from `~/.config/agents/mesh.json` |
 | `wfarm` | any machine with ssh to the hosts (macOS too, Python 3.9) | `wfarm run SPEC.json --detach`, then `wfarm wait NAME`: a batch of idempotent shell jobs across machines from one queue, with no model polling. Each host's `slots` stay full; a failed job is retried on a host it has not tried; a coordinator crash resumes from `.wfarm/NAME/state.json`; outputs come back by rsync (`pull` patterns). A host that stops answering becomes *unreachable*, not lost: its detached jobs keep running, it is probed again every `reprobe_s`, and its results are collected when it answers; after `orphan_s` an idle host runs a second copy of a stuck job, the first to finish counts and the other is stopped (that host is pulled last, without overwriting). A host is *busy* (no new jobs; its jobs get a second copy after `busy_move_s`) while hostlease quiet is held, Feral game mode or a Wine server runs, `~/.config/wfarm/busy` exists or the spec's `busy_check` succeeds. Host `tags` and job `needs` route capability jobs (gpu); `alt` routes are tried when the main route cannot connect (direct first, then `via` another host); `wake` runs only when jobs wait for a sleeping host. Per-host `env` reaches each job; optional `sync`, `sync_exclude`, `sync_delete` and a `check` that must print the same everywhere. It makes no calls while clim reports this machine offline |
