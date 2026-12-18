@@ -86,6 +86,8 @@ MCP_READ_ONLY_PATHS = frozenset({
     "/api/doctor",
     "/api/fleet/models/matrix",
     "/api/fleet/status",
+    "/api/fleet/work",
+    "/api/fleet/work/probe",
     "/api/governor",
     "/api/gpu/forecast",
     "/api/gpu/game-mode",
@@ -1090,6 +1092,47 @@ def api_call(
         ) from exc
 
 
+FLEET_WORK_CACHE = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "amm" / "fleet-work.json"
+
+
+def fleet_work(*, history: bool = False, groups: bool = True) -> dict[str, Any]:
+    """The hub's fleet-work snapshot; offline, the last one kept, with this machine refreshed locally."""
+    q = urllib.parse.urlencode({"history": str(history).lower(), "groups": str(groups).lower()})
+    try:
+        snap = api_call(f"/api/fleet/work?{q}", target="hub", timeout=8.0)
+        probe = api_call("/api/fleet/work/probe", target="hub", timeout=8.0)
+        FLEET_WORK_CACHE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = FLEET_WORK_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"snapshot": snap, "probe": probe.get("probe"), "saved_at": time.time()}))
+        os.replace(tmp, FLEET_WORK_CACHE)
+        snap["hub_reachable"] = True
+        return snap
+    except Exception as exc:
+        hub_error = str(exc)[:200]
+    try:
+        cached = json.loads(FLEET_WORK_CACHE.read_text())
+    except Exception:
+        return {"hub_reachable": False, "error": hub_error, "hosts": [], "rk2": None}
+    snap = cached.get("snapshot") or {}
+    now = time.time()
+    for h in snap.get("hosts", []):
+        h["stale"] = True
+        if h.get("sampled_at"):
+            h["age_s"] = round(now - h["sampled_at"], 1)
+    if cached.get("probe"):
+        try:
+            p = subprocess.run([sys.executable, "-"], input=cached["probe"], capture_output=True, text=True, timeout=20)
+            local = json.loads(p.stdout.strip().splitlines()[-1])
+            me = socket.gethostname().split(".")[0].lower()
+            for h in snap.get("hosts", []):
+                if h.get("name") == "mac" and platform.system() == "Darwin" or h.get("name", "").lower() == me:
+                    h.update(local, ok=True, stale=False, sampled_at=now, age_s=0.0, error=None)
+        except Exception:
+            pass
+    snap.update(hub_reachable=False, error=hub_error, cached_at=cached.get("saved_at"))
+    return snap
+
+
 def wait_op(op_id: str, *, target: str = "default", timeout: float = 900.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     op: Any = None
@@ -1331,6 +1374,20 @@ def _mcp_tool_defs() -> list[dict[str, Any]]:
                     "detail": {"type": "boolean", "default": False},
                     "target": {"type": "string", "default": "default"},
                 },
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "amm_fleet_work",
+            "description": (
+                "Load, CPU temperature and running work on every machine (venge, sd, work, the Mac, alienware), "
+                "plus rk2 loops and their jobs, from the hub's /api/fleet/work. If the hub is unreachable, returns "
+                "the last snapshot (stale=true, with its age) and refreshes this machine itself."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"history": {"type": "boolean", "default": False},
+                               "groups": {"type": "boolean", "default": True}},
             },
             "annotations": ro,
         },
@@ -1658,6 +1715,8 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             {k: r[k] for k in _COMPACT_MODEL_FIELDS if k in r} if isinstance(r, dict) else r
             for r in rows
         ]
+    if name == "amm_fleet_work":
+        return fleet_work(history=bool(a.get("history", False)), groups=bool(a.get("groups", True)))
     if name == "amm_fleet_models_matrix":
         q = "?force=true" if a.get("force") else ""
         return api_call(f"/api/fleet/models/matrix{q}", target="hub", timeout=10.0)

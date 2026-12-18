@@ -58,7 +58,7 @@ KNOWN_READONLY_TOOLS: dict[str, set[str]] = {
         "amm_studio_saved_settings", "amm_jobs", "amm_gpu_history",
         "amm_gen_status", "amm_view_output", "amm_comfyui_nodes",
         "amm_comfyui_models", "amm_bench_models", "amm_bench_console",
-        "amm_fleet_status", "amm_fleet_models_matrix", "amm_gpu_occupancy",
+        "amm_fleet_status", "amm_fleet_models_matrix", "amm_fleet_work", "amm_gpu_occupancy",
         "amm_capabilities", "amm_api_read", "amm_idleq_list", "amm_idleq_log",
     },
     "rk2": {"loop_status", "loop_list", "loop_logs", "loop_history", "loop_check"},
