@@ -464,7 +464,7 @@ a bare ssh session show as `session` (`ssh!`): that is work outside every govern
 |---|---|---|---|
 | `venge` (owner host) | i9-14900KF, 30 threads, 62 GB, RTX 4090 | Busanjin loop (Unity, GPU, frame-time measurements), AMM hub, Weft | Only under `hostlease heavy -- CMD`, at most 8 workers. `rk2-governor` caps it, and Busanjin's playtests freeze it. |
 | `sd` | 6 threads, 30 GB, RTX 3090 (250 W limit) | AMM GPU peer, weft standby | **First choice for CPU batch.** At most 5 workers, `nice 19`. |
-| `work` (`julgmkwork`) | AMD, 16 threads, 28 GB, no NVIDIA GPU | mostly idle | Second choice for CPU batch. At most 14 workers, `nice 19`. Each project installs its own runtime first: Bun is not installed. |
+| `work` (`julgmkwork`) | AMD Ryzen 7 7735HS, 16 threads, 28 GB, integrated Radeon only | mostly idle | Second choice for CPU batch. At most 14 workers, and **only under a CPU quota**: `systemd-run --user --scope -p CPUQuota=800% -- nice -n 19 CMD`. Without it one worker alone passes 90 °C (limit 85.5 °C); with it 14 workers peaked at 80 °C (measured 2026-12-18). The 800% is for the whole machine, so batches running together split it. Bun 1.3.14 is in `~/.bun/bin`. |
 | `macbook` | Apple M3, 8 cores, 24 GB | the owner's laptop; SGJ sessions, Busanjin driven over `ssh venge` | At most 7 workers. Never start a Busanjin worker here. |
 | `alienware` | RTX 3080 laptop, wakeable | GPU overflow | Wake it only for GPU work that sd and venge cannot take. |
 
