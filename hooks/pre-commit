@@ -14,8 +14,10 @@ root="$(git rev-parse --show-toplevel)"
 "$root/scripts/commit-checks" secrets || { echo "✗ commit blocked: see the credential-like lines above." >&2; exit 1; }
 "$root/scripts/commit-checks" tty || { echo "✗ commit blocked: see the unguarded prompt above." >&2; exit 1; }
 
-mapfile -t files < <(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)SKILL\.md$' || true)
-[ "${#files[@]}" -eq 0 ] && exit 0
+# Portable across bash 3.2 (macOS /bin/bash has no mapfile).
+files=()
+while IFS= read -r f; do files+=("$f"); done < <(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)SKILL\.md$' || true)
+[ "${#files[@]:-0}" -eq 0 ] && exit 0
 
 if python3 "$root/validate-skills.py" --fix "${files[@]}"; then
   git add -- "${files[@]}"          # re-stage any auto-fixes so they land in this commit
