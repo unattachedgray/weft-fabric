@@ -447,6 +447,12 @@ so that nothing overheats. Before you start batch work on another machine, read 
 row in the table below. Read the live load (`uptime`, `rk2 status`, `hostlease status`)
 first. Do not rely on what a handoff says.
 
+Live view of every machine's load, CPU temperature against its limit, heaviest work by systemd
+unit and the rk2 loops with their jobs: venge AMM `GET /api/fleet/work` (MCP `amm_fleet_work`,
+also through `wamm-mcp` and `wptc`), the Fluxglass fleet tile and FLEET WORK section on venge's
+top bar, AMM's FLEET WORK sidebar panel, and the AMM Mac client's Work & Load page. Processes in
+a bare ssh session show as `session` (`ssh!`): that is work outside every governor.
+
 | Machine | Hardware | Role | Batch from other projects |
 |---|---|---|---|
 | `venge` (owner host) | i9-14900KF, 30 threads, 62 GB, RTX 4090 | Busanjin loop (Unity, GPU, frame-time measurements), AMM hub, Weft | Only under `hostlease heavy -- CMD`, at most 8 workers. `rk2-governor` caps it, and Busanjin's playtests freeze it. |
