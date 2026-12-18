@@ -48,7 +48,7 @@ principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)
 cli-targets.json              every CLI's paths and optional instructions_source, as DATA
-tools/                        wsecret, wtask, wreplica, wmachine, wfleet, wptc (wptc-mcp), wamm (wamm-mcp), updateall, hw-recorder, core-verify, wfarm, hostlease
+tools/                        wsecret, wtask, wreplica, wmachine, wfleet, wptc (wptc-mcp), wamm (wamm-mcp), updateall, hw-recorder, core-verify, wfarm, hostlease, git-credential-wsecret-github
 scripts/agentsync             the convergence command
 scripts/amm-mcp               wires wamm-mcp into each detected CLI's MCP config on AMM client machines (`~/.config/amm/client.json`)
 scripts/ptc-mcp               wires wptc-mcp into each detected CLI's MCP config (enabled by default)
@@ -439,6 +439,12 @@ provision <host>`, whose terminal selector displays only credential names and
 scopes. For non-interactive use, `--keys NAME,NAME` makes the grant explicit;
 `--all` includes only portable LLM-provider credentials. Higher-authority and
 machine-specific scopes always require selection by name.
+
+**GitHub login on a new machine:** run `wagent secrets provision <host> --keys GH_TOKEN`
+on the owner host. The target's next sync points git at
+`tools/git-credential-wsecret-github`, which reads the token from wsecret each time git
+asks. A machine where git can already log in (through `gh`, for example) is left alone.
+The token is the same everywhere, so revoking it on GitHub cuts off every machine.
 
 Selected values travel only in SSH standard input—not Git, command arguments,
 logs, journals, or chat. The target merges into its mode-0600 scope files,

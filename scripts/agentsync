@@ -558,6 +558,41 @@ def sync_tools(dry: bool, quiet: bool) -> None:
         link(tool, at, dry)
 
 
+def git_has_github_login() -> bool:
+    """Can git already get a github.com password without asking? The value is never shown."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_ASKPASS", "SSH_ASKPASS")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        r = run(["git", "-c", "core.askPass=", "credential", "fill"], env=env, timeout=20,
+                input="protocol=https\nhost=github.com\n\n")
+    except subprocess.TimeoutExpired:
+        return True  # a helper that waits for someone is still a login; leave it alone
+    return r.returncode == 0 and any(
+        line.startswith("password=") and line != "password=" for line in r.stdout.splitlines())
+
+
+def sync_github_login(dry: bool, quiet: bool) -> None:
+    """Let git reach github.com with the GH_TOKEN registered in wsecret.
+
+    Acts only where that name is registered and git has no working login, so a
+    machine that uses `gh` or its own helper keeps it.
+    """
+    names = run([sys.executable, str(REPO / "tools" / "wsecret"), "list"]).stdout.splitlines()
+    if "GH_TOKEN\tgithub" not in names or git_has_github_login():
+        return
+    say("github login:", quiet)
+    helper = Path.home() / ".local" / "bin" / "git-credential-wsecret-github"
+    if dry:
+        changed.append("WOULD let git log in to github.com with wsecret's GH_TOKEN")
+        return
+    r = run(["git", "config", "--global", "--replace-all",
+             "credential.https://github.com.helper", str(helper)])
+    if r.returncode or not git_has_github_login():
+        problems.append("github login: git still cannot get GH_TOKEN from wsecret")
+        return
+    changed.append("git logs in to github.com with wsecret's GH_TOKEN")
+
+
 MARKET = "unatt"
 INSTALLED_PLUGINS = Path.home() / ".claude" / "plugins" / "installed_plugins.json"
 KNOWN_MARKETPLACES = Path.home() / ".claude" / "plugins" / "known_marketplaces.json"
@@ -865,6 +900,7 @@ def main() -> int:
 
     sync_github_trust(args.dry_run, args.quiet)
     sync_tools(args.dry_run, args.quiet)
+    sync_github_login(args.dry_run, args.quiet)
     refresh_marketplace(args.dry_run, args.quiet)
 
     if args.json:
