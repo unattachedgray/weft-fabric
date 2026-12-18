@@ -80,9 +80,12 @@ if command -v xterm >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
 fi
 
 # 2. macOS Terminal.app
-if [ "$(uname -s)" = Darwin ] && command -v osascript >/dev/null 2>&1; then
-  MAC_CMD="bash $(printf '%q' "$RUNNER") $(printf '%q' "$JOB_DIR")"
-  launch_and_verify "Terminal.app" osascript -e 'on run argv' -e 'tell application "Terminal"' -e 'activate' -e 'do script (item 1 of argv)' -e 'end tell' -e 'end run' "$MAC_CMD" && exit 0
+# `open` a .command file: scripting Terminal through osascript needs the Automation
+# permission, and while that prompt is unanswered osascript hangs without an error (2026-12-18).
+if [ "$(uname -s)" = Darwin ] && command -v open >/dev/null 2>&1; then
+  printf '#!/bin/bash\nexec bash %q %q\n' "$RUNNER" "$JOB_DIR" > "$JOB_DIR/run.command"
+  chmod 700 "$JOB_DIR/run.command"
+  launch_and_verify "Terminal.app" open -a Terminal "$JOB_DIR/run.command" && exit 0
 fi
 
 # 3. Windows / WSL Fallbacks
