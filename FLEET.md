@@ -440,6 +440,36 @@ names and modes on read-back. `--replace` is the explicit overwrite gate.
 
 ---
 
+## Placement and load limits (owner rules, 2026-12-18)
+
+Several projects share the fleet. Each machine runs at most **90% of what is safe**,
+so that nothing overheats. Before you start batch work on another machine, read its
+row in the table below. Read the live load (`uptime`, `rk2 status`, `hostlease status`)
+first. Do not rely on what a handoff says.
+
+| Machine | Hardware | Role | Batch from other projects |
+|---|---|---|---|
+| `venge` (owner host) | i9-14900KF, 30 threads, 62 GB, RTX 4090 | Busanjin loop (Unity, GPU, frame-time measurements), AMM hub, Weft | Only under `hostlease heavy -- CMD`, at most 8 workers. `rk2-governor` caps it, and Busanjin's playtests freeze it. |
+| `sd` | 6 threads, 30 GB, RTX 3090 (250 W limit) | AMM GPU peer, weft standby | **First choice for CPU batch.** At most 5 workers, `nice 19`. |
+| `work` (`julgmkwork`) | AMD, 16 threads, 28 GB, no NVIDIA GPU | mostly idle | Second choice for CPU batch. At most 14 workers, `nice 19`. Each project installs its own runtime first: Bun is not installed. |
+| `macbook` | Apple M3, 8 cores, 24 GB | the owner's laptop; SGJ sessions, Busanjin driven over `ssh venge` | At most 7 workers. Never start a Busanjin worker here. |
+| `alienware` | RTX 3080 laptop, wakeable | GPU overflow | Wake it only for GPU work that sd and venge cannot take. |
+
+The 90% rule:
+- **CPU:** use at most 90% of the threads, counting everything that runs on the
+  machine. On venge, `rk2-governor` enforces this.
+- **Temperature:** keep the CPU package under 90% of its critical temperature
+  (90 °C on venge). On venge, `rk2-governor` lowers its target 10% a tick
+  while the package is over that limit. Other machines have no enforcement yet: check `sensors` or
+  `/sys/class/hwmon/*/temp*_input` during long runs, and back off at the limit.
+- **GPU:** draw at most 90% of the card's default power limit. sd is set to
+  250 W. venge's 4090 is still at its 450 W default (target: 405 W, which needs sudo on venge).
+
+Never launch batch work as a bare `setsid nohup` over ssh on venge. That puts it in the ssh
+session's scope, where neither the governor nor `hostlease quiet` can see it. On
+2026-12-18, a 16-worker SGJ league started that way took 20 of venge's 30 threads and
+held the CPU package at 91 °C.
+
 ## Programmatic Tool Calling (`wptc`)
 
 Fabric ships `tools/wptc` (and symlink `tools/wptc-mcp`), a stdlib-only sandboxed Programmatic Tool Calling CLI and stdio MCP gateway, and wires it into Codex, Claude Code, Antigravity (the Gemini target), Cursor, Pi and Hermes via `scripts/ptc-mcp` on every sync.
