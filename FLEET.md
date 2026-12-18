@@ -300,7 +300,7 @@ still works. Re-run `wagent mesh` by hand to refresh it.
 
 With the mesh in place, from **any** member:
 
-- `wagent wake <who> [--no-wait] [--timeout 60] [--lease 300] [--full-speed]` —
+- `wagent wake <who> [--no-wait] [--timeout 120] [--lease 300] [--full-speed]` —
   sends WoL/WoWLAN magic packets to sleeping mesh members (directly if on the
   same LAN, or relayed over SSH through a same-LAN mesh peer such as the owner
   host), waits for SSH, and optionally extends a remote wake lease / closed-lid
@@ -340,6 +340,10 @@ calls on demand when its NIC supports Wake-on-LAN or Wake-on-WLAN (`s2idle` +
      `~/.local/bin/wremote wake-lan <member>` (the relay reads MAC/IP from its
      own local `mesh.json` — no shell or arbitrary Python is passed), then
      polls the target directly over Tailscale SSH until it answers.
+   - The sender repeats 3 s bursts until the member answers: a Wi-Fi card in a long
+     sleep misses single broadcasts. After 20 s it also asks the `relay`. A Mac on the
+     same LAN sends by itself, so it can wake a member while the owner host is offline.
+   - A woken member starts its own fabric sync, because it slept through the hourly one.
    - Once reachable, if `clamshell-wake-guard` is installed on the target,
      `wremote` calls `clamshell-wake-guard hold <lease> [--full-speed]` to keep
      it awake for the job and optionally lift closed-lid thermal throttling.
@@ -355,6 +359,9 @@ calls on demand when its NIC supports Wake-on-LAN or Wake-on-WLAN (`s2idle` +
      `sshd-session` child processes so idle `-N` tunnels do not pin the box
      awake, plus wake leases and active AMM jobs), then re-suspends after idle
      cooldown. Opening the lid releases the guard immediately.
+     It also holds an arrival window after an open-lid resume, and
+     `clamshell-wake-guard run -- CMD` keeps the machine awake for a detached job
+     (use it as the `wrap` of a sleeping host in a `wfarm` spec).
    - **Closed-lid thermal throttle:** a root daemon watching UPower
      `LidIsClosed` caps the discrete GPU (power limit + max graphics clock) and
      switches to `power-saver` while the lid is shut, restoring full speed when

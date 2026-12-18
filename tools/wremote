@@ -533,8 +533,30 @@ def _local_broadcasts() -> set[str]:
         return set()
 
 
+def _macos_gw_macs() -> set[str]:
+    """The same answer without iproute2; macOS arp drops leading zeros (28:94:1:57:ce:cb)."""
+    try:
+        route = subprocess.check_output(["netstat", "-rn", "-f", "inet"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return set()
+    macs = set()
+    for gw, dev in re.findall(r"^default\s+(\d+\.\d+\.\d+\.\d+)\s+\S+\s+(\S+)", route, re.M):
+        if not dev.startswith("en"):
+            continue
+        try:
+            out = subprocess.check_output(["arp", "-n", gw], text=True, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        m = re.search(r"\bat\s+((?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2})\b", out)
+        if m:
+            macs.add(":".join(f"{int(x, 16):02x}" for x in m.group(1).split(":")))
+    return macs
+
+
 def _local_gw_macs() -> set[str]:
     """Gateway ARP MACs of local non-VPN default routes — distinguishes sites sharing 192.168.1.0/24."""
+    if sys.platform == "darwin":
+        return _macos_gw_macs()
     try:
         route = subprocess.check_output(["ip", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
@@ -571,6 +593,11 @@ def _private_ipv4(ip: str) -> bool:
         return False
 
 
+# A Wi-Fi card asleep hears broadcasts only at the access point's DTIM beacons and misses some.
+# One short burst is enough after a short sleep; keep sending so a deep sleeper gets many chances.
+WOL_BURST_S = 3.0
+
+
 def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
     import socket as _sock
     raw_mac = _valid_mac(mac)
@@ -583,14 +610,17 @@ def _send_wol_local(mac: str, broadcast: str, lan_ip: str) -> None:
         raise RuntimeError("refused: no valid private IPv4 wake destination")
     with _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM) as s:
         s.setsockopt(_sock.SOL_SOCKET, _sock.SO_BROADCAST, 1)
-        for _ in range(3):
+        end = time.monotonic() + WOL_BURST_S
+        while True:
             for ip in targets:
                 for port in (9, 7):
                     try:
                         s.sendto(pkt, (ip, port))
                     except OSError:
                         pass
-            time.sleep(0.15)
+            time.sleep(0.2)
+            if time.monotonic() >= end:
+                break
 
 
 def _is_on_local_lan(wake: dict, known: dict[str, str]) -> bool:
@@ -685,11 +715,14 @@ def _ssh_awake(host: str) -> bool:
 
 
 def _extend_wake_lease(host: str, lease: int, full_speed: bool) -> str:
+    """Hold the member awake, and converge its fabric: a sleeper misses the hourly sync for days."""
     if lease <= 0 and not full_speed:
         return ""
     sec = max(60, lease)
     flag = " --full-speed" if full_speed else ""
-    script = f"if command -v clamshell-wake-guard >/dev/null 2>&1; then clamshell-wake-guard hold {sec}{flag}; fi"
+    script = f"if command -v clamshell-wake-guard >/dev/null 2>&1; then clamshell-wake-guard hold {sec}{flag}; fi; "
+    script += ("if command -v systemctl >/dev/null 2>&1; then "
+               "systemctl --user start --no-block weft-fabric-sync.service >/dev/null 2>&1; fi; true")
     r = execute(host, PATH_PREFIX + script, timeout=15)
     return r.stdout.strip()
 
@@ -718,12 +751,16 @@ def wake_one(name: str, host: str, known: dict[str, str], wait: bool,
             elapsed = round(time.monotonic() - start, 1)
             note = _extend_wake_lease(host, lease, full_speed)
             return True, f"woke in {elapsed}s ({via})" + (f"; {note}" if note else "")
-        if time.monotonic() - last_send >= 8:
+        if time.monotonic() - last_send >= 6:
             try:
                 _send_wol(name, wake, known)
             except RuntimeError:
                 pass
             last_send = time.monotonic()
+            # Still deaf after a while: let the relay send too, from its own side of the network.
+            relay = wake.get("relay", "")
+            if via == "local LAN" and time.monotonic() - start > 20 and relay and known.get(relay, "local") != "local":
+                execute(known[relay], f"~/.local/bin/wremote wake-lan {name}", timeout=20)
     return False, f"timed out after {timeout}s ({via})"
 
 
@@ -749,7 +786,7 @@ def cmd_run(spec: str, command: list[str], timeout: int, as_json: bool,
     if wake:
         known = members()
         for name, host in sorted(targets.items()):
-            ok, msg = wake_one(name, host, known, wait=True, timeout=60, lease=max(180, timeout + 60),
+            ok, msg = wake_one(name, host, known, wait=True, timeout=120, lease=max(180, timeout + 60),
                                full_speed=full_speed)
             if not as_json:
                 print(f"wake {name}: {msg}", file=sys.stderr)
@@ -870,7 +907,7 @@ def main(argv: list[str]) -> int:
     m = sub.add_parser("mesh"); m.add_argument("--check", action="store_true")
     w = sub.add_parser("wake"); w.add_argument("targets")
     w.add_argument("--no-wait", action="store_true")
-    w.add_argument("--timeout", type=int, default=60)
+    w.add_argument("--timeout", type=int, default=120)
     w.add_argument("--lease", type=int, default=300)
     w.add_argument("--full-speed", action="store_true")
     wl = sub.add_parser("wake-lan"); wl.add_argument("target")

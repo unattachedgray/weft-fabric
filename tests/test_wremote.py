@@ -177,6 +177,15 @@ class WakeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.w._send_wol_local("c4:03:a8:bb:9b:ee", "8.8.8.8", "1.1.1.1")
 
+    def test_macos_gateway_mac_is_normalised_and_skips_vpn(self):
+        from unittest.mock import patch
+        outs = {"netstat": "Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGScg en0\n"
+                           "default 100.64.0.1 UGSI utun4\n",
+                "arp": "? (192.168.1.1) at 28:94:1:57:ce:cb on en0 ifscope [ethernet]\n"}
+        with patch.object(self.w.sys, "platform", "darwin"), \
+             patch.object(self.w.subprocess, "check_output", side_effect=lambda cmd, **kw: outs[cmd[0]]):
+            self.assertEqual(self.w._local_gw_macs(), {"28:94:01:57:ce:cb"})
+
     def test_ssh_awake_handles_timeout_without_crashing(self):
         from unittest.mock import patch
         with patch.object(self.w.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ssh"], 8)):
