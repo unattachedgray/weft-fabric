@@ -4,13 +4,13 @@ description: Turn user-provided research, notes, DOCX files, or prior drafts int
 ---
 # Build an Unattached article
 
-Work in the site repository containing `web/fb/pages-src/` and
-`web/fb/tools/build-page.py`. Treat supplied research as evidence, not copy;
+Work in the site repository containing `site/pages-src/` and
+`site/tools/build-page.py`. Treat supplied research as evidence, not copy;
 treat current published sources as the design authority.
 
 This skill is for the `/doc/` issue format only. A short piece, a news brief,
 or an edit to an existing blog post does not need a built page: it goes through
-the owner-only `/write` editor (`web/fb/api/entries.php`; see `web/fb/CANVAS.md`,
+the owner-only `/write` editor (`site/api/entries.php`; see `site/CANVAS.md`,
 section 글쓰기). Choose `/doc/` when the piece needs the full issue frame:
 statistics band, chapters, references.
 
@@ -60,7 +60,7 @@ statistics band, chapters, references.
     copies. Compare the final page size with recent flagship documents; treat a
     multi-megabyte jump as a regression requiring review.
 12. Build with the repository environment:
-    `.venv/bin/python web/fb/tools/build-page.py <slug>`.
+    `.venv/bin/python site/tools/build-page.py <slug>`.
 13. Run `verify-page.mjs`, `check-links.mjs`, and current SPA/card checks.
     Inspect screenshots in light and dark themes. Distinguish genuine failures
     from known historical or live-only assertions and fix real contrast,

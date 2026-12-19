@@ -40,7 +40,7 @@ class PrunePlan(unittest.TestCase):
             shutil.copy2(ROOT / rel, self.repo / rel)
         self.exe(self.repo / "plugins/claude-stack/skills/multi-ai-review/scripts/panel", PANEL)
         self.exe(self.home / ".local/bin/claude", CLAUDE)
-        for name in ("agy", "codex", "timeout", "jq"):
+        for name in ("agy", "codex", "timeout", "jq", "systemd-run"):
             self.exe(self.home / ".local/bin" / name, "#!/bin/sh\n")
         self.rules = self.repo / "principles/AGENTS.md"
         self.put(self.rules, RULES)
@@ -121,6 +121,20 @@ class PrunePlan(unittest.TestCase):
         plan = self.analyze([self.cut, *bad])
         self.assertEqual([e["id"] for e in plan["edits"]], ["e1"])
         self.assertEqual(len(plan["owner"]), 2)
+
+    def test_table_rows_comments_and_frontmatter_are_safe(self):
+        machine = self.home / ".config/agents/MACHINE.md"
+        self.put(machine, "# Machine\n\n| host | Ubuntu somewhere | never touch sshd |\n\nPlain filler text here.\n")
+        bad = [self.edit("a", "| host | Ubuntu somewhere |", "| x |", file=machine),
+               self.edit("b", "Plain filler text here.", "<!-- x", file=machine),
+               self.edit("c", "Use when idle. \n---", "x---", file=self.skill),
+               self.edit("d", "idle\ndescription: Use", "idle", file=self.skill)]
+        self.assertEqual([e["id"] for e in self.analyze([self.cut, *bad])["edits"]], ["e1"])
+
+    def test_a_skill_that_guards_something_is_the_owners(self):
+        self.put(self.skill, "---\nname: idle\ndescription: Guards a secret.\n---\nbody\n")
+        plan = self.analyze([self.cut], store=["idle", "idle"])
+        self.assertEqual((plan["store"], len(plan["owner"])), ([], 1))
 
     def test_private_text_stays_out_of_the_repo_and_revisions_add_nothing_new(self):
         page = self.repo / "PAGE.md"

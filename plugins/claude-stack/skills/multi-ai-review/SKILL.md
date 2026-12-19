@@ -49,7 +49,7 @@ Always set `PANEL_KIND` and `PANEL_TARGET`. Default members are `agy codex grok`
 |---|---|---|
 | `claude` | `claude -p --permission-mode plan --disallowedTools Agent --disable-slash-commands --no-session-persistence --json-schema S --output-format json` | `.structured_output // .result` |
 | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --disable multi_agent --disable multi_agent_v2 --output-schema S -o F` | `F` |
-| `agy` | `agy --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --print-timeout Ts --json-schema S -p` | last `.result.response` |
+| `agy` | `bwrap --ro-bind / / … --bind ~/.gemini/antigravity-cli … agy --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --print-timeout Ts --json-schema S -p` | last `.result.response` |
 | `cursor-agent` | `cursor-agent -p --trust --mode ask --output-format json` | `.result` |
 | `grok` | `bwrap --ro-bind / / … --bind ~/.grok ~/.grok grok --always-approve --no-subagents --no-memory --json-schema S -p … --output-format json` | `.structured_output // .text` |
 

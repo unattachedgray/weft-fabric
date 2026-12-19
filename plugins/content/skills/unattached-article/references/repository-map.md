@@ -1,13 +1,13 @@
 # Repository map
 
-- Authored HTML: `web/fb/pages-src/<slug>.html`
-- Search/manifest sidecar: `web/fb/pages-src/<slug>.md`
-- Shared doc additions: `web/fb/pages-src/{reskin.css,makeover.css}`
-- Builder: `web/fb/tools/build-page.py`
-- Generated artifacts: `web/fb/public/pages/`
-- Manifest: `web/fb/public/pages/index.json`
-- Document RSS: `web/fb/public/pages/docs.xml`
-- Verification: `web/fb/tools/{verify-page,verify-live,verify-spa,check-links}.mjs`
+- Authored HTML: `site/pages-src/<slug>.html`
+- Search/manifest sidecar: `site/pages-src/<slug>.md`
+- Shared doc additions: `site/pages-src/{reskin.css,makeover.css}`
+- Builder: `site/tools/build-page.py`
+- Generated artifacts: `site/public/pages/`
+- Manifest: `site/public/pages/index.json`
+- Document RSS: `site/public/pages/docs.xml`
+- Verification: `site/tools/{verify-page,verify-live,verify-spa,check-links}.mjs`
 - Format reference: the repository's `docs/doc-pages-template.md`
 - Theme handoff reference: the repository's `docs/theming.md`
 
