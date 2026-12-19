@@ -126,7 +126,7 @@ done
 ### Which skills are actually used
 
 ```bash
-wprune skills --days 90 --fleet
+wprune skills --fleet        # the last 30 days; --days for another window
 ```
 
 It counts sessions whose tool calls really opened a skill, in Claude, Codex and agy, on every machine
@@ -165,7 +165,7 @@ one line that names it where someone in that emergency will look: FLEET.md or th
 
 Owner rule, 2026-12-19: anything unused is taken out of the loaded set and stored for later. Two ways:
 
-**Park it in place** when it may live in this public repo. References into its folder keep working, and every
+**Park it in place** when it lives in this repo. References into its folder keep working, and every
 machine still has it:
 
 ```bash
@@ -176,10 +176,9 @@ python3 validate-skills.py && bash scripts/regen-catalog.sh
 
 `wprune skills` lists what is parked. Parked files are not maintained and not audited again.
 
-**Move it to the archive** when it was installed by hand or may not be published: `~/.config/agents/skill-archive/`
+**Move it to the archive** when it was installed by hand: `~/.config/agents/skill-archive/`
 on the owner host. No CLI loads it and the daily encrypted backup covers it. Compare every file before removing the
-original, and add a row to the README there. This repo is public, so check the `license:` line of anything
-vendored: a skill marked Proprietary does not belong here at all.
+original, and add a row to the README there.
 
 Say in the commit why each one went.
 

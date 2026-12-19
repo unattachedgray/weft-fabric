@@ -1,6 +1,6 @@
 ---
 name: fabric-prune
-description: Trim, prune and speed up the agent setup itself - always-loaded instructions, machine notes, skills, stale vault facts, token and time waste. Use when asked to prune, trim, slim, clean up or audit skills or agent config, to make agents cheaper or faster, or when a task says the always-loaded text grew.
+description: Trim, prune and speed up the agent setup itself - always-loaded instructions, machine notes, skills, stale vault facts, token and time waste. Use when asked to prune, trim, slim, clean up or audit skills or agent config, to make agents cheaper or faster, to find or bring back a retired skill, or when a task says the always-loaded text grew.
 ---
 # Fabric prune
 
@@ -11,7 +11,7 @@ what each cut really saved.
 ## The pass
 
 1. **Measure.** `wprune measure` (bytes per CLI, against the leanest recent row) and
-   `wprune skills --days 90 --fleet` (sessions that really opened each skill).
+   `wprune skills --fleet` (the last 30 days) (sessions that really opened each skill).
 2. **Cut the largest thing first.** The table below says where to look and who decides.
 3. **Measure again**, and put before and after in the commit message or the machine note.
 4. **Feed the skill.** Add or correct a row in [references/efficiency.md](references/efficiency.md)
@@ -39,6 +39,7 @@ one low-priority task when the text grows by more than 10%. That task is the usu
   get read.
 - **Saving beats readiness** (owner rule, 2026-12-19). An unused skill, hook or plugin is stored, not kept loaded
   in case it is needed. It is stored, never destroyed, so a wrong call costs one rename.
+- **Use is the only test.** Not the licence, the size or the origin. One real use in the last 30 days keeps it.
 - **Zero use still has to mean something.** It says nothing for a skill younger than 30 days, for one that was
   never linked, or for a machine that did not answer. A skill that another skill, a hook or an output style
   points at is in use through that caller.
@@ -46,6 +47,19 @@ one low-priority task when the text grows by more than 10%. That task is the usu
   Claude built-ins. Check every CLI before calling something redundant.
 - **Check callers by path** before moving or renaming: `~/dev/weft`, `~/dev/pete`, the timers.
 - **One cut per commit**, with the reason, so that it can be put back alone.
+
+## Finding and bringing back what was stored
+
+`wprune stored [word]` prints each stored skill with what it does and its path. The same list is the vault note
+`stored-skills`, which every machine can reach with `wrecall`. Look there before writing a skill from scratch.
+
+- **Need it once:** read its `PARKED.md` or `SKILL.md` and work from that. Nothing has to be reinstalled.
+- **Need it regularly:** rename `PARKED.md` back, or copy the folder from the archive to its place.
+- **Not worth it:** when the stored text is a general tutorial, or old enough to mislead, do the task directly and
+  write a short new skill only if the task comes back.
+
+After storing or restoring anything, run `wprune stored --bank` on the owner host, so that the list stays true.
+For a retired hook or plugin, put a folder with a `SKILL.md` in the archive that says what it did and how to wire it.
 
 ## Keys and signatures
 

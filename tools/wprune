@@ -4,9 +4,11 @@
   wprune measure                  size of the always-loaded text for each CLI, against the last rows
   wprune measure --if-due DAYS    the same for the timer: silent unless DAYS have passed; files one
                                   shared task when the text has grown by more than 10%
-  wprune skills [--days 90]       sessions that really opened each skill: Claude, Codex, agy
+  wprune skills [--days 30]       sessions that really opened each skill: Claude, Codex, agy
   wprune skills --fleet           the same, added up over every machine that answers
-  (both take --json)
+  wprune stored [WORD ...]        what was retired, what it does, where it is, how to bring it back
+  wprune stored --bank            write that list to the vault note `stored-skills` (owner host)
+  (measure and skills take --json)
 
 It reads and counts. It never edits or deletes: the fabric-prune skill holds the judgment.
 Only numbers are kept, in ~/.local/state/weft/prune.jsonl.
@@ -28,6 +30,7 @@ import time
 HOME = Path.home()
 REPO = Path(__file__).resolve().parents[1]
 LEDGER = HOME / ".local" / "state" / "weft" / "prune.jsonl"
+ARCHIVE = HOME / ".config" / "agents" / "skill-archive"
 MESH = HOME / ".config" / "agents" / "mesh.json"
 SKILL_DIRS = {"claude": HOME / ".claude/skills", "codex": HOME / ".codex/skills", "agy": HOME / ".gemini/config/skills"}
 CLAUDE_CUT = 1536   # Claude Code cuts each description here
@@ -281,17 +284,60 @@ def skills(days: float, fleet: bool, as_json: bool) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- what is stored
+
+def stored() -> list:
+    """[(name, what it does, SKILL.md or PARKED.md)] for the parked skills and this machine's archive."""
+    files = [p for base in ("plugins/*/skills/*", "principles/skills/*") for p in REPO.glob(base + "/PARKED.md")]
+    files += [Path(d) / "SKILL.md" for d, dirs, names in os.walk(ARCHIVE)
+              if "SKILL.md" in names and not dirs.clear()]  # a skill's own folders are not searched
+    rows = []
+    for file in files:
+        m = re.search(r"^description:\s*(.*?)(?=^[\w-]+:|^---)", read(file), re.S | re.M)
+        text = " ".join((m.group(1) if m else "").split()).strip("\"'>|- ")
+        rows.append((file.parent.name, text, file))
+    return sorted(rows, key=lambda r: (r[0], str(r[2])))
+
+
+def show_stored(words: list, bank: bool) -> int:
+    rows = stored()
+    if bank:
+        if not ARCHIVE.is_dir():
+            print("wprune: the archive is on the owner host; run this there", file=sys.stderr)
+            return 1
+        lines = [f"- **{n}**: {t[:160]} `{str(p.parent).replace(str(HOME), '~')}`" for n, t, p in rows]
+        body = (f"Retired skills, hooks and plugins, {len(rows)} in all on {time.strftime('%Y-%m-%d')}. Nothing loads them. "
+                "Paths in weft-fabric exist on every machine, the others only on the owner host (venge). Use one: read its "
+                "SKILL.md or PARKED.md. Bring it back: see the fabric-prune skill. Written by `wprune stored --bank`.\n\n"
+                + "\n".join(lines))
+        return subprocess.run([shutil.which("wnote") or str(HOME / ".local/bin/wnote"), "stored-skills"],
+                              input=body, text=True).returncode
+    hits = [r for r in rows if all(w.lower() in (r[0] + " " + r[1]).lower() for w in words)]
+    for name, text, file in hits:
+        print(f"{name}\n    {text[:200]}\n    {str(file).replace(str(HOME), '~')}")
+    if not hits:
+        print("nothing stored here matches")
+    if not ARCHIVE.is_dir():
+        print("\nThis machine has only the parked skills. The full list: wrecall --brief stored-skills")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="action", required=True)
     m = sub.add_parser("measure")
     m.add_argument("--if-due", type=float, metavar="DAYS")
     s = sub.add_parser("skills")
-    s.add_argument("--days", type=float, default=90)
+    s.add_argument("--days", type=float, default=30)
     s.add_argument("--fleet", action="store_true")
+    k = sub.add_parser("stored")
+    k.add_argument("words", nargs="*")
+    k.add_argument("--bank", action="store_true")
     for p in (m, s):
         p.add_argument("--json", action="store_true")
     a = ap.parse_args()
+    if a.action == "stored":
+        return show_stored(a.words, a.bank)
     return measure(a.if_due, a.json) if a.action == "measure" else skills(a.days, a.fleet, a.json)
 
 

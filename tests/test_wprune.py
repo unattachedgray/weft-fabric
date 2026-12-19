@@ -65,6 +65,15 @@ class Wprune(unittest.TestCase):
         rows = (self.home / ".local/state/weft/prune.jsonl").read_text().splitlines()
         self.assertEqual(len(rows), 1)
 
+    def test_stored_finds_archived_skills_by_what_they_do(self):
+        self.put(".config/agents/skill-archive/from-x/old/SKILL.md",
+                 "---\nname: old\ndescription: Sorts film libraries. Use when asked.\n---\n")
+        self.put(".config/agents/skill-archive/from-x/old/sub/SKILL.md", "---\nname: inner\ndescription: film\n---\n")
+        out = self.run_tool("stored", "film")
+        self.assertIn("from-x/old/SKILL.md", out)
+        self.assertNotIn("sub/SKILL.md", out)
+        self.assertIn("nothing stored", self.run_tool("stored", "zzz-none"))
+
 
 if __name__ == "__main__":
     unittest.main()

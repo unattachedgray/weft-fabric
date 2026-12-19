@@ -456,7 +456,7 @@ are ratcheted in `SIZE_BASELINE` and may only shrink.
 
 Owner rule (2026-12-19): a skill, hook or plugin that is not used is not loaded. Park a skill in place by renaming
 `SKILL.md` to `PARKED.md`, so no CLI lists it, links into its folder still work and one rename brings it back. What
-may not be public goes to `~/.config/agents/skill-archive/` on the owner host. **Before either, check §2**:
+was installed by hand goes to `~/.config/agents/skill-archive/` on the owner host. Use is the only test. **Before either, check §2**:
 confirm it is unused on every CLI, not just the one you happen to be running in.
 
 The periodic maintenance pass is the `fabric-prune` skill (it absorbed `skill-audit` on
