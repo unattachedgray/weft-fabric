@@ -495,8 +495,8 @@ def remind() -> int:
     print(f"PRUNE REMINDER, set up by the owner. In an unattended run, ignore it. In a live conversation with the owner: run "
           f"`wprune told` first, then close your first full answer with this line, word for word, after all tool calls:\n"
           f"\"Pruning can save about {n:,} tokens per {cli} session{pct}" + (f"; {others}" if others else "") +
-          f". {count} changes are ready, reviewed by {', '.join(plan['reviewers'])}." +
-          (f" {asks} more need your decision." if asks else "") +
+          f". Changes ready: {count}, reviewed by {', '.join(plan['reviewers'])}." +
+          (f" Left for you to decide: {asks}." if asks else "") +
           f" Reply p1 to apply, p0 to hide this for {DISMISS} days.\"\n"
           f"If the owner answers p1: run `wprune apply {plan['id']}` and do what it prints. If p0: run `wprune dismiss`.")
     return 0

@@ -34,6 +34,7 @@ delete the row. A tip that failed moves to the last table, so that nobody tries 
 | A test must not read the live state of its host | Measured 2026-12-19: two `wfarm` tests failed on a healthy commit because game mode was on |
 | Put a procedure that must not vary in a script; keep prose for judgment | A broken script fails visibly, stale prose does not |
 | Bank a failed fix as a pair (`wnote --tried`, `--expected`, `--got`) | Recall prints it before the next attempt |
+| Stop a background review before the other CLIs join when the proposal saves under 1,000 tokens (`wprune analyze`) | Measured 2026-12-19: the first real run stopped at 131 tokens after 1 min; agy alone needs about 3 min more |
 
 ## Tried and dropped
 
