@@ -24,7 +24,10 @@ any change is *all four agents*, immediately.
 broken path, a dangling symlink, a stale command) freely. But adding, retiring,
 restructuring, or re-linking — and any edit to `principles/AGENTS.md`, which is
 loaded into every session of every CLI — is a decision for the owner, not one
-to make inside a single session because it looked right from there.
+to make inside a single session because it looked right from there. Two standing
+exceptions (owner, 2026-12-19), both through the `fabric-prune` skill and both reported:
+storing what nobody uses, except guards, and cutting `AGENTS.md` lines that fail its
+instruction test.
 
 A change that is obviously right for one CLI is frequently wrong for another,
 and the failure is silent: nobody notices a skill went missing from a CLI they

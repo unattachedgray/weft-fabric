@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Detector: code-graph — which code graph a project uses (replaces graphify.sh).
 #
-# Shared rule (principles/AGENTS.md, "Code Graphs"): one graph per project.
+# Shared rule (principles/AGENTS.md, "Tools to reach for first"): one graph per project.
 # Graphify for mixed technical projects (much of the meaning in docs, specs,
 # PDFs), codebase-memory MCP for pure codebases. A fixed rule over file
 # counts, not a model call: the input is measurable and this runs at every

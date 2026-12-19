@@ -1,6 +1,6 @@
 ---
 name: graphify
-description: "Turns a folder (code, docs, papers, images, videos) into a persistent knowledge graph (graphify-out/: graph.json, GRAPH_REPORT.md, graph.html) with community detection and query/path/explain tools. Use when the user types /graphify, in a project whose AGENTS.md or CLAUDE.md chooses Graphify, or where graphify-out/ already exists. Shared rule (principles/AGENTS.md, Code Graphs): one graph per project, so in a project that uses codebase-memory MCP do not use this for routine code questions."
+description: "Turns a folder (code, docs, papers, images, videos) into a persistent knowledge graph (graphify-out/: graph.json, GRAPH_REPORT.md, graph.html) with community detection and query/path/explain tools. Use when the user types /graphify, in a project whose AGENTS.md or CLAUDE.md chooses Graphify, or where graphify-out/ already exists. Shared rule (principles/AGENTS.md): one graph per project, so in a project that uses codebase-memory MCP do not use this for routine code questions."
 ---
 # /graphify
 

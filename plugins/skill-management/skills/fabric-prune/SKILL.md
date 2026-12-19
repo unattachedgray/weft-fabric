@@ -49,6 +49,11 @@ The owner's wording of a preference is evidence: shorten around it, do not softe
 `AGENTS.local-model.md` is judged separately. After a pass, ask a fresh session of each CLI a few questions whose answers
 you moved, and see whether it finds them. A pointer nobody follows is a deletion.
 
+**Shortening is where meaning leaks.** After a pass, have another model compare the old and new text for lost exceptions,
+changed scope, contradictions and triggers that do not match. On 2026-12-19 that found real losses in a rewrite that looked
+clean: "except guards" was gone, a rule for scripts had become a rule for terminals, and a rule needed in routine work had
+moved to a skill that opens only for debugging. Keep each line's conditions, exceptions and subject.
+
 ## Rules that keep a cut safe
 
 - **Moved is not deleted.** A fact that prevents damage (a held-offline CPU core, "never touch
