@@ -127,9 +127,22 @@ def rk_brief() -> None:
         print("RK context unavailable. Check rk fleet for managed projects.", flush=True)
 
 
+def prune_reminder() -> None:
+    """Savings that wait for the owner's yes (`wprune auto`). The Claude hook shows them itself."""
+    tool = Path(__file__).resolve().parent / "wprune"
+    if os.environ.get("WPRUNE_JOB") or not (Path.home() / ".local/state/weft/prune/auto").is_file():
+        return
+    try:
+        out = subprocess.run([sys.executable, str(tool), "remind"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    print(out, end="", flush=True)
+
+
 def main(argv: list[str]) -> int:
     if NAME == "wtask" and argv == ["brief"]:
         rk_brief()
+        prune_reminder()
     if LOCAL.is_file():
         os.execv(str(LOCAL), [str(LOCAL), *argv])
     if NAME == "wnote" and "--by" not in argv:

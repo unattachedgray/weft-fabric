@@ -469,7 +469,8 @@ confirm it is unused on every CLI, not just the one you happen to be running in.
 
 The periodic maintenance pass is the `fabric-prune` skill (it absorbed `skill-audit` on
 2026-12-19). It covers skills and everything else that loads into each session. `tools/wprune`
-does the measuring, and `flywheel-audit` is its mirror: that one decides what to *adopt*.
+does the measuring and, where `wprune auto on` was run, a weekly background review
+(`scripts/prune_plan.py`) whose edits wait for the owner's yes. `flywheel-audit` is its mirror: that one decides what to *adopt*.
 
 One trap it records: measuring usage by grepping the skill name across
 transcripts is wrong. A deleted filler skill scored 52 "uses" from prose

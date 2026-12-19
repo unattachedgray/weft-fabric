@@ -123,7 +123,11 @@ cmd_run() {
       # GOTCHA: --mode plan + --dangerously-skip-permissions => status:"ERROR".
       # Without skip-permissions it auto-denies tools and returns status:"SUCCESS"
       # with an EMPTY response and exit 0. --json-schema only binds under stream-json.
-      agy)    timeout -k 15 "$TIMEOUT" agy --output-format stream-json --dangerously-skip-permissions \
+      # Skip-permissions also lets it write, so where bubblewrap exists only its own state is writable.
+      agy)    AGY_BOX=()
+              command -v bwrap >/dev/null && AGY_BOX=(bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp
+                --bind "$HOME/.gemini" "$HOME/.gemini" --chdir "$PWD")
+              timeout -k 15 "$TIMEOUT" ${AGY_BOX[@]+"${AGY_BOX[@]}"} agy --output-format stream-json --dangerously-skip-permissions \
                 --disable-slash-commands --print-timeout "${TIMEOUT}s" \
                 ${PANEL_AGY_MODEL:+--model "$PANEL_AGY_MODEL"} \
                 ${PANEL_AGY_EFFORT:+--effort "$PANEL_AGY_EFFORT"} \

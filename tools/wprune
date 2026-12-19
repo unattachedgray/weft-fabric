@@ -10,8 +10,15 @@
   wprune stored --bank            write that list to the vault note `stored-skills` (owner host)
   (measure and skills take --json)
 
-It reads and counts. It never edits or deletes: the fabric-prune skill holds the judgment.
-Only numbers are kept, in ~/.local/state/weft/prune.jsonl.
+  wprune auto on|off|status       weekly background review on this machine (off until switched on)
+  wprune analyze [--force]        run that review now: a strong model proposes, the other CLIs check
+  wprune plan [--json]            the reviewed savings, ready to apply, and what needs the owner
+  wprune apply ID | undo          after the owner says yes: apply that plan with backups, or put it back
+  wprune dismiss                  after the owner says no: no reminder for 30 days
+  wprune remind | told            the reminder for a session start, and "shown today"
+
+Only `apply` and `undo` edit anything. The fabric-prune skill holds the judgment, and
+scripts/prune_plan.py the review. Counts are kept in ~/.local/state/weft/prune.jsonl.
 """
 from __future__ import annotations
 
@@ -35,6 +42,7 @@ MESH = HOME / ".config" / "agents" / "mesh.json"
 SKILL_DIRS = {"claude": HOME / ".claude/skills", "codex": HOME / ".codex/skills", "agy": HOME / ".gemini/config/skills"}
 CLAUDE_CUT = 1536   # Claude Code cuts each description here
 GROWTH = 1.10
+REVIEW_DAYS = 7
 TOO_NEW = 30        # days; zero use of a younger skill says nothing
 AUDIT = 12          # a session that opens more skills than this is reviewing them, not using them
 OPENED = re.compile(rb"skills/(?:[\w.-]+/)*(?:([\w-]+)|\{([\w,-]+)\})/SKILL\.md")
@@ -110,7 +118,20 @@ def total(row: dict) -> int:
     return sum(v["instructions"] + v["descriptions"] for v in row["clis"].values())
 
 
+def planner():
+    """scripts/prune_plan.py, loaded only when it is needed."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    sys.dont_write_bytecode = True
+    import prune_plan
+    return prune_plan
+
+
 def measure(due: float | None, as_json: bool) -> int:
+    if due is not None:   # the timer's call
+        try:
+            planner().spawn(sys.modules[__name__], REVIEW_DAYS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"wprune: the background review did not start: {exc}", file=sys.stderr)
     rows = history()
     if due is not None and rows and time.time() - rows[-1]["at"] < due * 86400:
         return 0
@@ -239,13 +260,10 @@ def remote(days: float) -> dict:
     return out
 
 
-def skills(days: float, fleet: bool, as_json: bool) -> int:
-    machines = {"here": usage(days)}
-    if as_json and not fleet:
-        print(json.dumps({"usage": machines["here"]}))
-        return 0
-    if fleet:
-        machines.update(remote(days))
+def skill_table(days: float, fleet: bool, machines: dict | None = None) -> tuple:
+    """([one row per installed skill], machines that did not answer)."""
+    if machines is None:
+        machines = {"here": usage(days), **(remote(days) if fleet else {})}
     off, lengths = overrides(), {}
     for folder in SKILL_DIRS.values():
         lengths.update(described(folder))
@@ -267,6 +285,17 @@ def skills(days: float, fleet: bool, as_json: bool) -> int:
             verdict = "candidate"
         table.append({"skill": name, **n, "last": last, "off_in_claude": name in off, "chars": lengths[name], "verdict": verdict})
     table.sort(key=lambda r: (r["verdict"] != "used", r["verdict"], -(r["claude"] + r["codex"] + r["agy"]), r["skill"]))
+    return table, sorted(name for name, use in machines.items() if use is None)
+
+
+def skills(days: float, fleet: bool, as_json: bool) -> int:
+    machines = {"here": usage(days)}
+    if as_json and not fleet:
+        print(json.dumps({"usage": machines["here"]}))
+        return 0
+    if fleet:
+        machines.update(remote(days))
+    table, _ = skill_table(days, fleet, machines)
     if as_json:
         print(json.dumps({"skills": table}))
         return 0
@@ -335,7 +364,22 @@ def main() -> int:
     k.add_argument("--bank", action="store_true")
     for p in (m, s):
         p.add_argument("--json", action="store_true")
+    u = sub.add_parser("auto")
+    u.add_argument("word", nargs="?", choices=["on", "off", "status"], default="status")
+    n = sub.add_parser("analyze")
+    n.add_argument("--if-due", type=float, metavar="DAYS")
+    n.add_argument("--force", action="store_true")
+    sub.add_parser("plan").add_argument("--json", action="store_true")
+    sub.add_parser("apply").add_argument("id", help="the plan the owner said yes to, from `wprune plan`")
+    for name in ("undo", "dismiss", "remind", "told"):
+        sub.add_parser(name)
     a = ap.parse_args()
+    me = sys.modules[__name__]
+    if a.action in ("auto", "analyze", "plan", "apply", "undo", "dismiss", "remind", "told"):
+        p = planner()
+        return {"auto": lambda: p.auto(a.word), "analyze": lambda: p.analyze(me, a.if_due, a.force),
+                "plan": lambda: p.show(me, a.json), "apply": lambda: p.apply(me, a.id), "undo": p.undo,
+                "dismiss": p.dismiss, "remind": p.remind, "told": p.told}[a.action]()
     if a.action == "stored":
         return show_stored(a.words, a.bank)
     return measure(a.if_due, a.json) if a.action == "measure" else skills(a.days, a.fleet, a.json)

@@ -20,6 +20,22 @@ what each cut really saved.
 `wprune measure --if-due 7` runs from the hourly timer where the guardian is installed, and files
 one low-priority task when the text grows by more than 10%. That task is the usual reason to be here.
 
+## The weekly review and its reminder
+
+`wprune auto on` makes a machine run the pass by itself in the background (`wprune auto status` tells). A strong model
+proposes exact edits, the other CLIs review them, and nothing is edited. If at least 1,000 tokens per session can go, the
+owner sees one line a day at session start.
+
+- **p1 (yes):** run `wprune apply ID` with the id from the reminder, then do what it prints. It makes backups, skips text that changed since the review, and
+  reports predicted and real savings. `wprune undo` puts everything back.
+- **p0 (no):** run `wprune dismiss`. No reminder for 30 days.
+- `wprune plan` shows the edits and what was left for the owner. `wprune analyze --force` runs a review now.
+
+It costs a model run only when enough text changed since the last review, or after 30 days. Any change to a protective
+sentence is refused by the script and listed for the owner.
+
+## Where to cut
+
 | What | How to cut | Who decides |
 |---|---|---|
 | `~/.config/agents/MACHINE.md` | Keep what changes the next action on this machine. Move history, incident detail and per-host stories to `~/.config/agents/machine/<topic>.md`, leaving one line that says when to read it | You, after a backup copy |
