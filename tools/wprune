@@ -32,6 +32,7 @@ MESH = HOME / ".config" / "agents" / "mesh.json"
 SKILL_DIRS = {"claude": HOME / ".claude/skills", "codex": HOME / ".codex/skills", "agy": HOME / ".gemini/config/skills"}
 CLAUDE_CUT = 1536   # Claude Code cuts each description here
 GROWTH = 1.10
+TOO_NEW = 30        # days; zero use of a younger skill says nothing
 AUDIT = 12          # a session that opens more skills than this is reviewing them, not using them
 OPENED = re.compile(rb"skills/(?:[\w.-]+/)*(?:([\w-]+)|\{([\w,-]+)\})/SKILL\.md")
 INVOKED = re.compile(rb'"name":\s*"Skill".{0,200}?"skill":\s*"([\w:-]+)"')
@@ -257,7 +258,7 @@ def skills(days: float, fleet: bool, as_json: bool) -> int:
             verdict = "used"
         elif name not in ours:
             verdict = "not ours"
-        elif time.time() - born(name) < days * 86400:
+        elif time.time() - born(name) < TOO_NEW * 86400:
             verdict = "too new"
         else:
             verdict = "candidate"
@@ -274,7 +275,9 @@ def skills(days: float, fleet: bool, as_json: bool) -> int:
         day = time.strftime("%Y-%m-%d", time.localtime(r["last"])) if r["last"] else "-"
         claude = "off" if r["off_in_claude"] and not r["claude"] else r["claude"]
         print(f"{r['skill']:<30}{claude:>7}{r['codex']:>7}{r['agy']:>6}  {day:<12}{r['chars']:>6}  {r['verdict']}")
-    print("\n`candidate` means no use found, not useless: read the fabric-prune skill before retiring one.")
+    parked = sorted(p.parent.name for base in ("plugins/*/skills/*", "principles/skills/*") for p in REPO.glob(base + "/PARKED.md"))
+    print("\nparked: " + (", ".join(parked) or "none"))
+    print("`candidate` means no use found, not useless: read the fabric-prune skill before retiring one.")
     return 0
 
 

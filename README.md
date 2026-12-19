@@ -118,12 +118,12 @@ Plugins use commit-SHA versioning — every push to this repo bumps the version 
 | [`content`](plugins/content/) | 5 | PDF work and page operations, plain-English writing, and Unattached articles. |
 | [`design-taste`](plugins/design-taste/) | 1 | Design taste for any visual surface: surface modes, anti-slop rules, task references adapted from Impeccable, a local catalog of directions with dealing, and offline source and render checkers. |
 | [`devops`](plugins/devops/) | 8 | Authenticated Firefox control, the research procedure with Reddit, LAN and sudo access, Bottles installs and native game trainers. |
-| [`reverse-tooling`](plugins/reverse-tooling/) | 2 | REA artifact inspection, game internals, and iterative Ghidra analysis. |
+| [`reverse-tooling`](plugins/reverse-tooling/) | 0 | REA artifact inspection, game internals, and iterative Ghidra analysis. Both skills are parked. |
 | [`review`](plugins/review/) | 2 | Code quality and security review, for CLIs without built-ins. |
 | [`sculta`](plugins/sculta/skills/sculta/SKILL.md) | 1 | Parametric 3D assets, mesh inspection, previews and export. The launcher uses Node 18+ and npm on first use. |
 | [`skill-detectors`](plugins/skill-detectors/) | 1 + hooks | Surfaces context-conditional skills automatically — SessionStart emits `SKILL_SIGNAL` markers from disk state, UserPromptSubmit emits `SKILL_SIGNAL_CANDIDATE` markers from chat content. See [Skill detectors](#skill-detectors). |
 | [`skill-management`](plugins/skill-management/) | 1 | `fabric-prune`: the periodic pass that trims always-loaded text, retires skills and collects measured efficiency tips. |
-| [`universal-modder`](plugins/universal-modder/) | 9 | Game recon, repair, modding, cross-game mechanic ports, asset pipelines and field notes. |
+| [`universal-modder`](plugins/universal-modder/) | 3 | Game recon, repair, modding, cross-game mechanic ports, asset pipelines and field notes. Six skills are parked; game recon, fal assets and showcase video stay active. |
 
 For the live skill-by-skill catalog, install `catalog@unatt` and read `/catalog:browse-skills` — it's regenerated on every push.
 

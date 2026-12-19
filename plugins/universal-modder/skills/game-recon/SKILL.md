@@ -9,7 +9,7 @@ so every later step can rely on it.
 
 ## 0. Has another agent been here?
 `um kb search "<game>"` (and the engine name). A field note in the shared knowledge base can hand you the
-working versions, the route, and the gotchas before you touch anything. See the **share-field-notes** skill.
+working versions, the route, and the gotchas before you touch anything. See `skills/share-field-notes/PARKED.md`.
 
 ## 1. Find it and fingerprint it
 ```bash
@@ -62,4 +62,4 @@ Capture: the loader's name, repo, **current version and install steps**, the gam
 - Lab plan: backup <folders> (um backup), lab profile <how>, windowed <how>
 - Unknowns to resolve first: <list>
 ```
-Then continue with the mod-any-game loop (lab setup → source of truth → vertical slice).
+Then continue with the loop in `skills/mod-any-game/PARKED.md` (lab setup → source of truth → vertical slice).

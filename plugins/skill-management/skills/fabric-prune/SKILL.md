@@ -25,7 +25,8 @@ one low-priority task when the text grows by more than 10%. That task is the usu
 | `~/.config/agents/MACHINE.md` | Keep what changes the next action on this machine. Move history, incident detail and per-host stories to `~/.config/agents/machine/<topic>.md`, leaving one line that says when to read it | You, after a backup copy |
 | `~/.claude/CLAUDE.md` named-things table | Rows are read by name, so shorten cells before dropping rows. `wname --check` finds dead paths | Propose; the owner decides |
 | `principles/AGENTS.md` | A rule stays only if a capable agent would break it unprompted | Propose the exact diff; the owner decides |
-| Skills | [references/skill-audit.md](references/skill-audit.md): reachability first, then use, then callers | Propose a list; the owner decides |
+| Skills | [references/skill-audit.md](references/skill-audit.md): no use in 30 days means park or archive it. Check that it was reachable, then its callers | You (owner rule, 2026-12-19). Report what you retired |
+| Hooks, plugins, MCP servers | The same rule: not used, not loaded. Note how to turn it back on | You, except guards and anything that protects data or access |
 | Skill descriptions | They load even when the skill never runs. State the trigger in its first sentence; drop feature lists | You, if the triggers survive |
 | Vault notes that are no longer true | `wnote <slug> --supersedes "the old claim, in its own words" "what is true now"`. Recall then shows the old claim as withdrawn instead of finding it alone | You, with evidence |
 | Memory files | Delete the wrong ones, merge duplicates, keep one index line each | You |
@@ -36,8 +37,11 @@ one low-priority task when the text grows by more than 10%. That task is the usu
   sshd there", a required wrapper) stays in the always-loaded file. If unsure, it stays.
 - **Each pointer names its trigger.** "Read before changing a firewall rule" works. "See also" does not
   get read.
-- **Zero use is weak evidence.** It means nothing for a skill that is off, new or not linked, and
-  little for one that covers a rare emergency.
+- **Saving beats readiness** (owner rule, 2026-12-19). An unused skill, hook or plugin is stored, not kept loaded
+  in case it is needed. It is stored, never destroyed, so a wrong call costs one rename.
+- **Zero use still has to mean something.** It says nothing for a skill younger than 30 days, for one that was
+  never linked, or for a machine that did not answer. A skill that another skill, a hook or an output style
+  points at is in use through that caller.
 - **A shared file has readers you are not.** Codex and agy read the same files and lack some
   Claude built-ins. Check every CLI before calling something redundant.
 - **Check callers by path** before moving or renaming: `~/dev/weft`, `~/dev/pete`, the timers.

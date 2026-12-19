@@ -74,10 +74,7 @@ Browser and machine operations: authenticated Firefox control, Reddit research t
 
 Complementary artifact inspection with REA and persistent, evidence-driven Ghidra analysis.
 
-| Skill | Description |
-|---|---|
-| `/reverse-tooling:ghidra-iterative-re` | Use when reverse-engineering a game (or any binary) in Ghidra via MCP or PyGhidra - establishes the apply-cascade-verify loop, the SourceType trust model that stops an agent corroborating its own guesses, invariant bracketing against Ghi... |
-| `/reverse-tooling:reverse-engineer-anything` | Reverse engineer native, managed, Electron/JavaScript, packaged, and browser applications with REA, and read game internals for mods and trainers (decompilers, live memory, asset formats). Use shipped-artifact or requested runtime eviden... |
+_No skills declared._
 
 ### `sculta`
 
@@ -109,14 +106,8 @@ Game modding and repair workflows, engine recon, asset pipelines and field notes
 
 | Skill | Description |
 |---|---|
-| `/universal-modder:asset-pipeline` | Turn generated or hand-made art into exactly what a game engine loads. Covers sprite cutout, trim and nearest-neighbour fitting to frame sizes, pixelation to a palette, sprite sheets and strips, player/team-colour masks, seamless texture... |
 | `/universal-modder:fal-assets` | Generate game assets with fal (fal.ai) through the fal MCP server, the `um fal` CLI (REST) or `fal api`. Covers sprites and icons with transparent backgrounds, consistent variants and animation frames, pixel art, seamless textures, PBR m... |
-| `/universal-modder:game-automation` | Launch, see and drive a real game so an agent can test its own mods. Covers launching via Steam or the exe, windowed mode at a fixed size, screenshots of the game window (GPU-safe capture), clicking and typing into menus, holding keys, r... |
 | `/universal-modder:game-recon` | Figure out how a specific installed game can be modded, before writing any mod code. Covers where it's installed, the engine and version, managed vs native code, anti-cheat, loaders already present, save and config folders, and the commu... |
-| `/universal-modder:mashup-mods` | Build cross-game mashups and total conversions, the "Minecraft inside Elden Ring" or "skateboarding in MW2" kind. Covers passthrough mods (two games running at once and exchanging state, rendering and collision), porting one game's conte... |
-| `/universal-modder:mod-any-game` | Mod a PC game the user owns, taking an idea to working in the real game and recorded. It covers new items, weapons, enemies, bosses, units, civilizations, mechanics, art, sound, VR and cross-game mashups. Use when the user wants to mod, ... |
-| `/universal-modder:publish-mod` | Package and release a finished game mod. Covers the pre-release lint (no game files, decompiled code or leaked keys), README and install steps, credits and AI disclosure, versioning, where to upload (Nexus Mods, Steam Workshop, Thunderst... |
-| `/universal-modder:share-field-notes` | Search and contribute to the shared AI-modding knowledge base, where field notes record how specific games were modded, decompiled or reverse-engineered (exact versions, route, engine facts, verification, gotchas). Use before starting wo... |
 | `/universal-modder:showcase-video` | Record and cut a short showcase video of a game mod, or a compilation of clips, ready to post on X/YouTube. Records the game window with only the game's own audio, picks moments from contact sheets, and edits with one-line animated title... |
 
 ---

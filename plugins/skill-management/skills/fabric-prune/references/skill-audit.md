@@ -133,8 +133,8 @@ It counts sessions whose tool calls really opened a skill, in Claude, Codex and 
 that answers. How to read the verdicts:
 
 - `candidate`: reachable, old enough, no use found. A lead, not a decision.
-- `too new`: younger in this repo than the window.
-- `not ours`: installed by another tool or by hand, so not ours to retire here.
+- `too new`: younger than 30 days.
+- `not ours`: installed by another tool or by hand. The same rule applies, with the archive as the store.
 - `off` in the Claude column: `skillOverrides` switches it off there, so its zero says nothing.
   Measured 2026-10-30: 31 of 45 linked skills were off, and every one of them scored zero.
 - A machine listed as `no answer` is unknown, not zero.
@@ -158,27 +158,30 @@ Transcripts also only cover retained sessions. So: absence is weak evidence over
 a short window, strong evidence over months, and NO evidence at all for a skill
 nothing could invoke.
 
-Judgment: a skill that exists for a rare-but-critical moment (a restore
-procedure, an incident playbook) is allowed zero hits. A "how to write React"
-skill with zero hits is just dead weight.
+A rare-but-critical skill (a restore procedure, an incident playbook) is stored like any other, but leave
+one line that names it where someone in that emergency will look: FLEET.md or the machine note.
 
 ## Retiring
 
-Deletion is right; the history holds it. Do not build a `deprecated/` folder —
-that is how you end up auditing the graveyard too.
+Owner rule, 2026-12-19: anything unused is taken out of the loaded set and stored for later. Two ways:
 
-When the owner wants a copy at hand, put it outside the repo, in `~/.config/agents/skill-archive/` on the
-owner host (no CLI loads it, and the daily encrypted backup covers it). Compare every file before the `git rm`,
-and add a row to its README. This repo is public, so check the `license:` line of anything vendored: a
-skill marked Proprietary does not belong here at all.
+**Park it in place** when it may live in this public repo. References into its folder keep working, and every
+machine still has it:
 
 ```bash
-git rm -r plugins/<plugin>/skills/<name>
-# if that emptied the plugin, drop it from .claude-plugin/marketplace.json too
-python3 validate-skills.py
-bash scripts/regen-catalog.sh
-git commit   # say WHY each one went, not just that it went
+git mv plugins/<plugin>/skills/<name>/SKILL.md plugins/<plugin>/skills/<name>/PARKED.md   # back: the reverse
+grep -rnw "<name>" plugins principles --include=*.md    # point live skills at PARKED.md
+python3 validate-skills.py && bash scripts/regen-catalog.sh
 ```
+
+`wprune skills` lists what is parked. Parked files are not maintained and not audited again.
+
+**Move it to the archive** when it was installed by hand or may not be published: `~/.config/agents/skill-archive/`
+on the owner host. No CLI loads it and the daily encrypted backup covers it. Compare every file before removing the
+original, and add a row to the README there. This repo is public, so check the `license:` line of anything
+vendored: a skill marked Proprietary does not belong here at all.
+
+Say in the commit why each one went.
 
 ## Updating instead of retiring
 

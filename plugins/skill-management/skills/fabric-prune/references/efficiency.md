@@ -48,3 +48,4 @@ delete the row. A tip that failed moves to the last table, so that nobody tries 
 |---|---|---|---|---|
 | 2026-12-19 | venge | `MACHINE.md`: host stories, fleet registry and hardware history moved to `machine/*.md`, hosts now one table | 18,554 B | 11,995 B (about 1,640 tokens less in every session of every CLI) |
 | 2026-12-19 | macbook | 59 one-file skills from before the fabric moved to a backup folder | Claude 103 skills, 32,373 B | 44 skills, 17,863 B (about 3,630 tokens less per Claude session) |
+| 2026-12-19 | fleet (read on venge) | 8 skills moved out of the repo, 8 parked in place, 2 hand-installed ones archived | descriptions in bytes: agy 17,832, claude 9,942, codex 18,209 | agy 9,946, claude 8,354, codex 10,323 |

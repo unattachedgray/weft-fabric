@@ -88,7 +88,7 @@ Other useful endpoints:
   hero as `--ref` ("same robot, now firing, muzzle flash"). Don't ask one prompt for a whole sprite sheet;
   grids come out uneven.
 - **Many angles or frames of the same object:** go 3D. Take the concept, run `um fal model3d`, then
-  `um render3d` from the game's camera (asset-pipeline skill). That's how the AoE2 robotaxi got 16
+  `um render3d` from the game's camera (`skills/asset-pipeline/PARKED.md`). That's how the AoE2 robotaxi got 16
   consistent headings × 5 animations.
 - **No text or logos** in art unless wanted: models love to add them.
 

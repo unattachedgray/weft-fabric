@@ -7,7 +7,8 @@
   to `d7c146e4aab93b52e96998f5129101dfdc7f2e5f`: persistent annotation with
   apply/cascade/verify discipline, ABI checks and independent witnesses.
 
-These remain distinct skills because the workflow and state ownership differ.
+Both are parked since 2026-12-19 (no recorded use): read `skills/<name>/PARKED.md`, or rename it back to
+`SKILL.md`. These remain distinct skills because the workflow and state ownership differ.
 Read [the integration guide](../universal-modder/LOCAL-INTEGRATION.md) for routing
 and machine-local configuration. `game-re-tools` gives agents a common CLI even
 when their MCP client has not been configured. No global Java environment,

@@ -23,6 +23,10 @@ architecture, runtime and failure before changing anything.
 
 ## Complementary routes
 
+Parked since 2026-12-19, so no CLI lists them: `mod-any-game`, `asset-pipeline`, `game-automation`, `mashup-mods`,
+`publish-mod`, `share-field-notes`, `reverse-engineer-anything` and `ghidra-iterative-re`. Where this page names one,
+read its `PARKED.md`. To make one a normal skill again, `git mv` that file back to `SKILL.md`.
+
 | Target / need | Tool and skill |
 | --- | --- |
 | Engine, loader, saves, file formats | Universal Modder `game-recon` and `reverse-engineer-anything` (references/game-internals.md); `game-re-tools um scan` |
