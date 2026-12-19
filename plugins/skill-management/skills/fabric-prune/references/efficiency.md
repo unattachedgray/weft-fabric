@@ -10,6 +10,7 @@ delete the row. A tip that failed moves to the last table, so that nobody tries 
 |---|---|
 | Keep machine history out of always-loaded files; leave a pointer with a trigger | Measured 2026-12-19, see "Passes" |
 | Switching a skill off in Claude's `skillOverrides` saves tokens in Claude only. Codex and agy still load its description; use a `clis:` line to keep a skill out of them | Measured 2026-12-19: 9.9 KB of descriptions in Claude with 20+ skills off, 18 KB in Codex and agy with the same library |
+| Look for skills left over from before the fabric: `wprune measure` per machine, and the "unmanaged skill(s)" note of `agentsync` | Measured 2026-12-19: 60 old copies on the MacBook add about 14 KB of descriptions to each Claude session there |
 | Batch three or more read-only lookups outside the context (`wptc`, or one `python3` script over JSON output) and print only the answer | Expected; the `programmatic-tool-calling` skill has the method |
 | `wrecall --brief` first, the full `wrecall` only if it shows something | Measured: about 25 ms and no model, against 8 to 16 s |
 | Print a filtered slice (`--json` through a filter, `sed -n`, `grep -c`), never a whole log | Expected |
@@ -45,3 +46,4 @@ delete the row. A tip that failed moves to the last table, so that nobody tries 
 
 | Date | Machine | Change | Before | After |
 |---|---|---|---|---|
+| 2026-12-19 | venge | `MACHINE.md`: host stories, fleet registry and hardware history moved to `machine/*.md`, hosts now one table | 18,554 B | 11,995 B (about 1,640 tokens less in every session of every CLI) |

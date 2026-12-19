@@ -267,7 +267,7 @@ def skills(days: float, fleet: bool, as_json: bool) -> int:
         print(json.dumps({"skills": table}))
         return 0
     for name, use in machines.items():
-        print(f"{name}: " + ("no answer; its use is unknown" if use is None else
+        print(f"{name}: " + ("no answer, or no wprune there yet; its use is unknown" if use is None else
                              ", ".join(f"{cli} {d['sessions']} sessions" for cli, d in use.items())))
     print(f"\n{'SKILL':<30}{'CLAUDE':>7}{'CODEX':>7}{'AGY':>6}  {'LAST':<12}{'CHARS':>6}  VERDICT")
     for r in table:
