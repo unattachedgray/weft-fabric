@@ -23,13 +23,31 @@ one low-priority task when the text grows by more than 10%. That task is the usu
 | What | How to cut | Who decides |
 |---|---|---|
 | `~/.config/agents/MACHINE.md` | Keep what changes the next action on this machine. Move history, incident detail and per-host stories to `~/.config/agents/machine/<topic>.md`, leaving one line that says when to read it | You, after a backup copy |
-| `~/.claude/CLAUDE.md` named-things table | Rows are read by name, so shorten cells before dropping rows. `wname --check` finds dead paths | Propose; the owner decides |
-| `principles/AGENTS.md` | A rule stays only if a capable agent would break it unprompted | Propose the exact diff; the owner decides |
+| `~/.claude/CLAUDE.md` | Commands a session cannot guess, one line each. Names live in `~/.config/agents/names.md`; only the list of names loads, and `wname --pin` keeps a path loaded. `wname --check` finds dead paths | You, after a backup copy |
+| `principles/AGENTS.md` | The instruction test below, rule by rule | You may cut what fails it (owner, 2026-12-19) and report each cut. A new or changed rule is the owner's |
 | Skills | [references/skill-audit.md](references/skill-audit.md): no use in 30 days means park or archive it. Check that it was reachable, then its callers | You (owner rule, 2026-12-19). Report what you retired |
 | Hooks, plugins, MCP servers | The same rule: not used, not loaded. Note how to turn it back on | You, except guards and anything that protects data or access |
 | Skill descriptions | They load even when the skill never runs. State the trigger in its first sentence; drop feature lists | You, if the triggers survive |
 | Vault notes that are no longer true | `wnote <slug> --supersedes "the old claim, in its own words" "what is true now"`. Recall then shows the old claim as withdrawn instead of finding it alone | You, with evidence |
 | Memory files | Delete the wrong ones, merge duplicates, keep one index line each | You |
+
+## The instruction test
+
+Owner rule, 2026-12-19: retire instructions for anything a frontier model already does well unprompted, and load the
+rest only when it is needed. For each line that loads into every session, take the first answer that fits:
+
+1. **Would a strong model do this anyway?** Good engineering habits, careful reading, honest reporting. Cut it.
+2. **Can a script or hook enforce it?** Move it there, and keep the sentence only for CLIs without the hook.
+3. **Does it matter only during one kind of work?** Move it to the skill, topic note or project file for that work. Leave
+   a pointer that names the trigger ("before changing a firewall rule, read ...").
+4. **Is it a lookup table?** Put it in a file with a command that searches it. Keep the names loaded if an agent would
+   otherwise guess instead of looking.
+5. **Is it still true?** Check paths, services and versions against the running machine, and correct or drop it.
+6. **What stays:** owner preference, authority and permissions, facts that prevent damage, and wiring no model can guess.
+
+The owner's wording of a preference is evidence: shorten around it, do not soften it. Weaker models need more text, so
+`AGENTS.local-model.md` is judged separately. After a pass, ask a fresh session of each CLI a few questions whose answers
+you moved, and see whether it finds them. A pointer nobody follows is a deletion.
 
 ## Rules that keep a cut safe
 

@@ -6,7 +6,7 @@ description: Decide whether/how to adopt a new tool, library, idea, or pattern. 
 
 Run this before you **adopt, absorb, or build on** any new tool, library, idea, or pattern.
 Decide *flywheel-first* — does it compound, or is it just a tool — and let the answer shape
-*how* you wire it in. (Background: `AGENTS.md` → The flywheel lens.)
+*how* you wire it in.
 
 ## Step 1 — Is there a flywheel angle? Ask all three
 - **(a) Does it already HAVE a compounding loop?** Each use makes the next better.
@@ -42,6 +42,15 @@ review. Define a freshness observable appropriate to the loop, usually **manual 
 episode**, **time from signal to verified recovery**, and **repeat rate by incident signature**.
 Re-audit after ordinary use: the wheel is performing only when those outcomes improve, not merely
 when more artifacts are produced.
+
+## Step 2b — House rules for a loop you keep
+
+- Measure outcomes adopted, not activity generated. Read actions people already take (rerolls, keeps) instead of asking
+  for labels.
+- Harvest metrics at the moment of use, content-blind by construction: metric functions return scalars, only numbers are
+  kept, and a metric that needs retained content stays out. Passive samples are a separate population from controlled ones.
+- If a rule can be stated from measurements, write the rule. Use a model for open-ended input, or to find a rule that you
+  then bank. Do not hand-roll a brittle parser to avoid a model call that would do it properly.
 
 ## Step 3 — If there's NO angle (the honest fallback)
 Still adopt if it's genuinely useful, cheap, and reversible — but as a **plain tool, honestly labelled**. Don't fake a loop; don't reject a useful thing just for lacking one.

@@ -558,6 +558,12 @@ remain in place. Remove the server and revoke OAuth separately to disconnect.
 
 ## Rosenkreuz and external CLI handoffs
 
+Rules for an agent outside RK: use the registered project name and root, respect pauses, existing claims and the
+project's controller, and never start a competing worker. RK's own turns consume handoffs and must not claim
+themselves. Claims guide agents and Git staging, without locking the filesystem. Hand off finished work with `intake
+submit`, check `intake list --all` for that ID, report `pending_integration` as queued, and leave verification and
+resolution to RK.
+
 Rosenkreuz (`rk`) coordinates native queues and existing host controllers.
 `rk fleet` shows project names and phases. `rk orchestrator status` shows timer
 activity. Registration alone does not imply an active loop. `wtask brief`

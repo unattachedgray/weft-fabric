@@ -10,12 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SessionContext(unittest.TestCase):
-    def test_profiles_share_the_same_handoff(self):
-        sections = set()
-        for profile in (ROOT / 'principles').glob('AGENTS*.md'):
-            sections.add(profile.read_text().split('## Rosenkreuz', 1)[1].split('\n## ', 1)[0])
-        self.assertEqual(len(sections), 1)
-        self.assertIn('intake submit --id', sections.pop())
+    def test_every_profile_leads_to_the_handoff_commands(self):
+        """The shared core points at FLEET.md; the local-model profile carries the commands itself."""
+        section = lambda name: (ROOT / name).read_text().split('## Rosenkreuz', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('intake submit --id', section('FLEET.md'))
+        self.assertIn('intake submit --id', section('principles/AGENTS.local-model.md'))
+        core = (ROOT / 'principles/AGENTS.md').read_text()
+        self.assertIn('intake list', core)
+        self.assertIn('FLEET.md`, under Rosenkreuz', core)
 
     def test_local_context_does_not_replace_tasks(self):
         with tempfile.TemporaryDirectory() as d:

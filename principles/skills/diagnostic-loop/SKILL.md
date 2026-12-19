@@ -144,6 +144,14 @@ moves. Only then change code.
 - A null result is reported as *"instrument X, validated by control Y, saw
   nothing"* — never as a bare "nothing happened".
 
+## Comparing and confirming
+
+- Read the treatment back off the running system, not from the flag you passed.
+- Identify processes by executable, never by command line.
+- Reject noise by repeated direction, not margin size, and compare arms measured under the same conditions. Thin
+  evidence means measure again, not ask.
+- To detect more, add an independent angle rather than a better instrument.
+
 ## Stop rule
 
 Decide N before you start. After N rounds with no localization, change

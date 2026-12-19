@@ -231,6 +231,11 @@ that will never invoke it is not harmless.
 
 ## 2. The CLIs do not have the same features
 
+**Priority (owner, 2026-12-19):** Claude Code, Codex and agy are the working CLIs. Pi, DSH, Hermes, Bionic and the other
+local-model harnesses stay installed in one place (`~/AI/harnesses` on the owner host) so that they are easy to test.
+Keeping the fabric compatible with them is welcome and never a reason to slow down, complicate or enlarge what the
+working CLIs load.
+
 This is the rule most likely to be broken by a well-meaning agent.
 
 | | Claude Code | Codex | Gemini/Antigravity | Cursor |
