@@ -129,8 +129,7 @@ whichever browser answered, against whichever account was logged in there.
 `eval` runs in the page's MAIN world via `chrome.scripting.executeScript`, so it sees
 page globals but not an extension's isolated-world content-script state directly. To
 debug an extension's isolated-world script (e.g. a content script's closures), instead
-have that script expose a small message-based debug hook (see `facebook-comment-reader`-
-style patterns) or read `chrome://extensions` in a snapshot for load/permission errors.
+have that script expose a small message-based debug hook or read `chrome://extensions` in a snapshot for load/permission errors.
 
 **Never `navigate` the armed tab into another extension's `moz-extension://` page.**
 `chrome.tabs.update` to a foreign extension's privileged URL appears to never resolve in

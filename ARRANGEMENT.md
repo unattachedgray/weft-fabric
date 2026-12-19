@@ -449,7 +449,7 @@ git commit && git push
 
 A skill that sets a rule an agent could skip also ships a `pressure/` scenario that fails
 without it: `fabric-prune`'s `scripts/pressure-test`. `validate-skills.py` rejects a `SKILL.md` at
-20,000 bytes or more, because compaction cuts it there; the four older skills past that limit
+20,000 bytes or more, because compaction cuts it there; the three older skills past that limit
 are ratcheted in `SIZE_BASELINE` and may only shrink.
 
 ## 5. Retiring a skill

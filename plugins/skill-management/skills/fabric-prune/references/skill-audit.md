@@ -167,6 +167,11 @@ skill with zero hits is just dead weight.
 Deletion is right; the history holds it. Do not build a `deprecated/` folder —
 that is how you end up auditing the graveyard too.
 
+When the owner wants a copy at hand, put it outside the repo, in `~/.config/agents/skill-archive/` on the
+owner host (no CLI loads it, and the daily encrypted backup covers it). Compare every file before the `git rm`,
+and add a row to its README. This repo is public, so check the `license:` line of anything vendored: a
+skill marked Proprietary does not belong here at all.
+
 ```bash
 git rm -r plugins/<plugin>/skills/<name>
 # if that emptied the plugin, drop it from .claude-plugin/marketplace.json too

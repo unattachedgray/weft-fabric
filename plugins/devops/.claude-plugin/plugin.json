@@ -1,6 +1,6 @@
 {
   "name": "devops",
-  "description": "Browser and machine operations: authenticated Firefox control, Reddit research through an armed tab, Facebook comment exports, LAN access, privileged commands, setup wizards, and deployment tooling.",
+  "description": "Browser and machine operations: authenticated Firefox control, Reddit research through an armed tab, LAN access, privileged commands, and deployment tooling.",
   "author": {
     "name": "unattachedgray",
     "url": "https://github.com/unattachedgray"

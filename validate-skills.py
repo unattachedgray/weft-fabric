@@ -48,7 +48,6 @@ MAX_SKILL_BYTES = 20000
 # Skills already over the limit on 2026-11-02. A ratchet, not an allowance: each may
 # shrink but never grow. Lower a number when the file shrinks; remove it when under.
 SIZE_BASELINE = {
-    "plugins/content/skills/docx/SKILL.md": 20083,
     "plugins/review/skills/security-review/SKILL.md": 21433,
     "plugins/reverse-tooling/skills/ghidra-iterative-re/SKILL.md": 39392,
     "principles/skills/graphify/SKILL.md": 43789,

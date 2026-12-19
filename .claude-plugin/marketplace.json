@@ -22,7 +22,7 @@
     {
       "name": "content",
       "source": "./plugins/content",
-      "description": "Content + document tools: Office documents (docx/pptx/xlsx create+edit), PDF manipulation (extract, create, merge, forms) and structural page-ops (pdf-ops: merge/split/rotate/stamp), document-grounded analysis on local files (notebook, NotebookLM-style FTS5+MCP) or Google NotebookLM (browser-driven), ASD-STE100 Simplified Technical English (ste, with a paired Claude Code output style), and meme generation via memegen.link."
+      "description": "Content + document tools: PDF manipulation (extract, create, merge, forms) and structural page-ops (pdf-ops: merge/split/rotate/stamp), ASD-STE100 Simplified Technical English (ste, with a paired Claude Code output style), de-AI prose editing (unslop) and Unattached articles."
     },
     {
       "name": "design-taste",
@@ -32,12 +32,12 @@
     {
       "name": "devops",
       "source": "./plugins/devops",
-      "description": "Browser and machine operations: authenticated Firefox control, the serious-research procedure with Reddit, Facebook comment exports, LAN access, privileged commands, setup wizards, deployment tooling, Bottles installs, and native game trainers."
+      "description": "Browser and machine operations: authenticated Firefox control, the serious-research procedure with Reddit, LAN access, privileged commands, deployment tooling, Bottles installs, and native game trainers."
     },
     {
       "name": "review",
       "source": "./plugins/review",
-      "description": "Code review and security audit procedures — for CLIs without built-in review commands"
+      "description": "Code quality and security review procedures — for CLIs without built-in review commands"
     },
     {
       "name": "skill-detectors",

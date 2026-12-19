@@ -36,19 +36,15 @@ Anthropic ecosystem + cross-model tools: Claude API / Agent SDK app development 
 
 ### `content`
 
-Content + document tools: Office documents (docx/pptx/xlsx create+edit), PDF manipulation (extract, create, merge, forms) and structural page-ops (pdf-ops: merge/split/rotate/stamp), document-grounded analysis on local files (notebook, NotebookLM-style FTS5+MCP) or Google NotebookLM (browser-driven), ASD-STE100 Simplified Technical English (ste, with a paired Claude Code output style), and meme generation via memegen.link.
+Content + document tools: PDF manipulation (extract, create, merge, forms) and structural page-ops (pdf-ops: merge/split/rotate/stamp), ASD-STE100 Simplified Technical English (ste, with a paired Claude Code output style), de-AI prose editing (unslop) and Unattached articles.
 
 | Skill | Description |
 |---|---|
-| `/content:docx` | Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files). Triggers include: any mention of 'Word doc', 'word document', '.docx', or requests to produce professional documents with formattin... |
-| `/content:notebooklm` | Use this skill to query your Google NotebookLM notebooks directly from Claude Code for source-grounded, citation-backed answers from Gemini. Browser automation, library management, persistent auth. Drastically reduced hallucinations thro... |
 | `/content:pdf` | Comprehensive PDF manipulation toolkit for extracting text and tables, creating new PDFs, merging/splitting documents, and handling forms. When Claude needs to fill in a PDF form or programmatically process, generate, or analyze PDF docu... |
 | `/content:pdf-ops` | Reorder, merge, split, rotate, and stamp PDF pages. |
-| `/content:pptx` | Use this skill any time a .pptx file is involved in any way — as input, output, or both. This includes: creating slide decks, pitch decks, or presentations; reading, parsing, or extracting text from any .pptx file (even if the extracted ... |
 | `/content:ste` | Write or rewrite text in ASD-STE100 Simplified Technical English. Use when the user invokes it by name ("/ste", "use the ste skill", "apply ASD-STE100"), or when the STE Partial output style is active and you need the full word list or a... |
 | `/content:unattached-article` | Turn user-provided research, notes, DOCX files, or prior drafts into a newly written, visually rich long-form document for the unattached.me `/doc/` collection and a shorter copy-ready Facebook text derivative at finalization. Use when C... |
 | `/content:unslop` | Remove AI-cliche style from PUBLISHED prose (articles, news, docs pages) and give it a human voice. Use before shipping any public-facing text, or when the user says "unslop", "AI 문체 제거", or complains text "reads like AI". Not for termin... |
-| `/content:xlsx` | Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .csv, or .tsv file (e.g., adding columns, computing formulas, form... |
 
 ### `design-taste`
 
@@ -61,12 +57,11 @@ Design taste for any visual surface: surface modes, anti-slop rules, task refere
 
 ### `devops`
 
-Browser and machine operations: authenticated Firefox control, Reddit research through an armed tab, Facebook comment exports, LAN access, privileged commands, setup wizards, and deployment tooling.
+Browser and machine operations: authenticated Firefox control, Reddit research through an armed tab, LAN access, privileged commands, and deployment tooling.
 
 | Skill | Description |
 |---|---|
 | `/devops:bottles-game-install` | Install a Windows game from a user-provided local installer folder into Bottles, configure its runtime, create a launch shortcut, and verify installation and gameplay through direct testing. Use when asked to handle a Bottles game instal... |
-| `/devops:facebook-comment-reader` | Analyze local `facebook-rendered-comments/v1` JSON exports from the Browser Tunnel extension. Use when Codex needs to validate, filter, classify, summarize, compare, or turn exported Facebook comments and attached-media metadata into doc... |
 | `/devops:firefox-control` | Inspect and interact with the user's explicitly armed Firefox session through the Browser Tunnel extension and its local native host (legacy: weft's looking_glass.py relay). Use when an agent must view an authenticated page as rendered i... |
 | `/devops:game-trainer` | Build, extend or repair a native Linux GTK trainer for a single-player game on this machine (Bottles, Wine or Proton). Scaffolds a version-locked project, chooses the method, and sets the verification, install and rollback rules from six... |
 | `/devops:lan-machine-access` | Use a computer explicitly configured in the local SSH config (another desktop or laptop on the same LAN) for tasks that require direct LAN access. Use when the user names a known LAN machine or when a requested machine-to-machine task ca... |
@@ -74,7 +69,6 @@ Browser and machine operations: authenticated Firefox control, Reddit research t
 | `/devops:reddit-research` | Serious-research procedure. Check what past sessions and the vault already know (wrecall, raw transcripts), research multi-source, read Reddit through the owner's logged-in browser at a human pace, and bank distilled findings (wnote). Us... |
 | `/devops:sudo-run` | Run commands that need sudo (or any interactive password) by spawning a real terminal window for the password prompt, logging all output to a file, and watching for completion. Built for native Ubuntu Linux (ptyxis, gnome-terminal, x-ter... |
 | `/devops:system-audit` | Audit a Linux machine's hardware, OS, boot pipeline, storage I/O, memory, GPU, services, power/thermals, and networking to identify bottlenecks and speed traps, apply safe verified optimizations, and carry reusable patterns to the next m... |
-| `/devops:wizard` | Generate an interactive bash wizard that walks a human through steps only they can perform (OAuth consoles, hosting dashboards, CI secrets, app registrations). Use when a procedure needs the human at specific gates and would otherwise be... |
 
 ### `reverse-tooling`
 
@@ -124,14 +118,6 @@ Game modding and repair workflows, engine recon, asset pipelines and field notes
 | `/universal-modder:publish-mod` | Package and release a finished game mod. Covers the pre-release lint (no game files, decompiled code or leaked keys), README and install steps, credits and AI disclosure, versioning, where to upload (Nexus Mods, Steam Workshop, Thunderst... |
 | `/universal-modder:share-field-notes` | Search and contribute to the shared AI-modding knowledge base, where field notes record how specific games were modded, decompiled or reverse-engineered (exact versions, route, engine facts, verification, gotchas). Use before starting wo... |
 | `/universal-modder:showcase-video` | Record and cut a short showcase video of a game mod, or a compilation of clips, ready to post on X/YouTube. Records the game window with only the game's own audio, picks moments from contact sheets, and edits with one-line animated title... |
-
-### `website-cloner`
-
-Clone a live web page into an editable codebase with measured fidelity: Playwright scripts extract computed styles, authored CSS, assets, motion and interaction evidence; specs are generated per section; the model builds; pixelmatch and structural gates prove the result. Runs headless by default, or through the user's armed Firefox tab (Browser Tunnel) for logged-in pages. Skill: clone-website. Agents: extractor, builder, comparator.
-
-| Skill | Description |
-|---|---|
-| `/website-cloner:clone-website` | Clone a live web page into an editable codebase with measured fidelity: deterministic Playwright scripts extract computed styles, authored CSS, assets, motion and interaction evidence into a workspace; per-section specs are generated fro... |
 
 ---
 

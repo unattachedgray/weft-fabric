@@ -35,7 +35,15 @@ class LaunchdTimerTests(unittest.TestCase):
     def test_render_launchd_plist_parses_as_valid_plist(self):
         wagent = Path("/Users/alice/dev/weft-fabric/tools/wagent")
         log = Path("/Users/alice/Library/Logs/weft-fabric-sync.log")
-        xml_text = agentsync.render_launchd_plist(wagent, log, home=Path("/Users/alice"))
+        # Whether this host has the guardian must not decide the answer.
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "launch"
+            with mock.patch.object(agentsync, "GUARDIAN", launcher):
+                xml_text = agentsync.render_launchd_plist(wagent, log, home=Path("/Users/alice"))
+                launcher.touch()
+                guarded = agentsync.render_launchd_plist(wagent, log, home=Path("/Users/alice"))
+        self.assertEqual(plistlib.loads(guarded.encode("utf-8"))["ProgramArguments"],
+                         [str(launcher), "run", "--repo", str(agentsync.REPO), "--quiet", "--timer"])
         data = plistlib.loads(xml_text.encode("utf-8"))
         self.assertEqual(data["Label"], agentsync.LAUNCHD_LABEL)
         self.assertEqual(data["ProgramArguments"], [str(wagent), "sync", "--local", "--quiet"])
