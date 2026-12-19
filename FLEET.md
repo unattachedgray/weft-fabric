@@ -115,7 +115,9 @@ each machine needs:
 - `sync` — same release label but an older exact build;
 - a version such as `0.0.2` — release or compatibility upgrade required;
 - `repair` — code is current but live wiring drifted;
-- `timer` — code and wiring are current but automatic convergence is not active.
+- `timer` — code and wiring are current but automatic convergence is not active;
+- `a fix` (state `held`) — the machine refused or rolled back the newest commit and keeps the last
+  one that worked. The reason is printed under the table. Syncing again changes nothing; push a fix.
 
 Feature and fix releases use small patch increments (`0.0.1` → `0.0.2`). Reserve
 larger SemVer increments for a genuine compatibility boundary. Every
@@ -140,10 +142,42 @@ Each run, in order:
    uninstall marketplace copies of every other fabric plugin — their skills
    are already symlinked, and a copy pinned to a commit goes stale.
 
+Where the guardian is installed, it does step 1 and decides whether the new commit stays. See
+*Automatic rollback*.
+
 Exit 0 = converged (with or without changes). Exit 1 = a step failed. In
 `--check` mode, exit 2 means repairable drift was found. JSON protocol version
 1 reports detected CLIs, the configuration fingerprint, drift, notes, errors,
 and adapter states; controllers consume this instead of recreating the checks.
+
+### Automatic rollback
+
+`scripts/agentsync --install-guardian` turns this on for one machine; a push never does. It installs a
+copy of `scripts/fabric-guardian` in `~/.local/lib/weft-fabric/` and points the hourly timer at it. The
+copy is deliberate: a commit that breaks `wagent` or `agentsync` would break the tool that has to undo it.
+`wagent sync` goes through the same copy.
+
+1. Fetch. Offline means nothing changes.
+2. **Static check** of the new commit in a temporary folder: scripts parse with this machine's own Python
+   and bash, the sync sensor works, and the Bash guard gives known answers (`ls` passes, `sudo` does not).
+   A failure ends here, with the live tree untouched.
+3. Save the CLI and git config files (mode 0700 folder, deleted after the run), fast-forward, converge.
+4. **Live check**: `wagent` starts, no new sync errors or dangling links, the guard answers, and the
+   machine can still fetch. Faults that were there before the update are not blamed on it.
+5. Pass: the commit becomes `last_good`. Fail: `git reset --keep` to the old commit, converge again, and
+   file one task for the commit. A CLI config goes back only if it became unreadable; git config goes
+   back if fetching stays broken, because that is the way to the fix.
+
+A rejected commit is never retried and every newer one is tested afresh, so pushing a fix releases all
+machines. An update cut off by a crash or power loss is undone on the next run. A clone with uncommitted
+or unpushed work is checked and reported, never reset.
+
+State: `~/.local/state/weft/guardian.json` (`~/.local/lib/weft-fabric/launch status`). `hooks/pre-push`
+runs the same static check before anything reaches `main`. To turn it off on a machine, delete
+`~/.local/lib/weft-fabric` and run `scripts/agentsync --install-timer`.
+
+It undoes fabric files. It does not undo what a script did elsewhere, notice a bad instruction, or detect
+a hostile commit.
 
 ---
 
@@ -262,6 +296,7 @@ Symlinked into `~/.local/bin` by `agentsync`.
 | `hostlease` | Linux with a systemd user manager; a pass-through elsewhere | `hostlease heavy -- CMD` puts batch work in a `hostlease-heavy-*` scope; `hostlease quiet -- CMD` freezes those scopes and units matching `~/.config/hostlease.json` `heavy` patterns (default also `sgj-train-*.service`) while a timing measurement runs, then thaws them. A safety timer thaws after `--max` seconds (default 1200) even if the holder dies; `hostlease thaw` repairs by hand |
 | `updateall` | any machine | one command to update every package manager present — apt, dnf, pacman, paru/yay (AUR), snap, flatpak, global npm, pipx, uv tools, brew (formulae + casks + autoremove, run first on macOS), mas, fwupd, macOS `softwareupdate`, and a report of a newer distro release. Everything ordinary runs unattended, orphan removal and major npm bumps included. Only a firmware flash, a distro release upgrade, or a macOS `softwareupdate` is asked about, once, at the end, as a `[y/N]` (`y` or `yes` approve); no answer leaves it undone, and `-f` / `-r` pre-approve. Asks for the sudo password only when a root-requiring backend needs one. `sudo updateall` needs a one-time `sudo ln -s ~/.local/bin/updateall /usr/local/bin/updateall` per machine, since sudo's `secure_path` excludes `~/.local/bin` |
 | `wptc`, `wptc-mcp` | any machine | sandboxed Programmatic Tool Calling CLI and stdio MCP gateway |
+| `wprune` | any machine | `wprune measure` sizes the text every session loads, per CLI, and compares it with recent rows (`~/.local/state/weft/prune.jsonl`, numbers only); the guardian's timer runs it weekly and files a task on 10% growth. `wprune skills [--fleet]` counts sessions that really opened each skill. It never edits; the `fabric-prune` skill holds the judgment |
 | `wamm`, `wamm-mcp` | any machine | portable AMM Network client, forward-only SSH tunnel manager (`launchd` on macOS, `systemd` on Linux), `wagent wake` integration, and stdio MCP server |
 | `wvault` | any machine | vault client. **Not in this repo** — `wtoken install` ships it privately over ssh, and it carries the vault endpoint and auth header |
 | `wtoken` | **owner host only** | mints and revokes vault tokens. Deliberately not distributed |
@@ -611,7 +646,7 @@ native CLI and OS safeguards. The dashboard uses loopback on the RK host.
 
 - **A copy is a bug.** Everything is a symlink into the repo. `agentsync`
   converts an identical hand-placed copy into a symlink and *refuses* to replace
-  one that differs, reporting it instead.
+  one that differs, reporting it instead. One exception: the guardian's installed copy.
 - **Machine-specific facts never enter the repo.** They go in `MACHINE.md`.
 - **Convergence pulls; it never commits or pushes.** Publishing stays deliberate.
 - **`--ff-only`, and never over a dirty tree.**
@@ -639,5 +674,7 @@ native CLI and OS safeguards. The dashboard uses loopback on the RK host.
 - **Cursor project slugs under `~/.cursor/projects/` are lossy** — long paths are
   truncated and hashed — so uncovered projects are *reported*, never decoded back
   into paths. Throwaway `/tmp` dirs are filtered out of that report.
+- **Commits are unsigned**, and every machine takes `main` within the hour. The guardian catches
+  broken commits, not hostile ones.
 - **`wtask`'s store is a file on the owner host**, not the vault. The list is
   shared across machines only because the shim tunnels there.

@@ -111,7 +111,8 @@ def probe(name: str, host: str) -> dict:
                    fingerprint=report.get("repo_fingerprint", "?"),
                    version=report.get("fabric_version", "?"),
                    fabric_protocol=report.get("fabric_protocol", 0),
-                   clis=report.get("detected_clis", []), errors=report.get("errors", []))
+                   clis=report.get("detected_clis", []), errors=report.get("errors", []),
+                   guardian=report.get("guardian") or {})
     except subprocess.TimeoutExpired:
         out["err"] = "timeout"
     except json.JSONDecodeError:
@@ -142,7 +143,8 @@ def cmd_status(full: bool) -> int:
 
     print(f"{'MACHINE':<22}{'VERSION':<10}{'BUILD':<9}{'STATE':<12}{'NEEDS':<12}CLIS")
     counts = {"ok": 0, "offline": 0, "drifted": 0, "unreachable": 0, "outdated": 0,
-              "protocol-error": 0, "error": 0, "unknown": 0, "missing": 0}
+              "protocol-error": 0, "error": 0, "held": 0, "unknown": 0, "missing": 0}
+    reasons: list[str] = []
     for r in rows:
         # A leaf that is off is a state, not a fault: nothing in the fleet may
         # depend on a leaf being on. Only a leaf that answers can be unhealthy.
@@ -152,7 +154,12 @@ def cmd_status(full: bool) -> int:
             state, fingerprint, version, needs = r["err"], "-", "-", "reachable"
         else:
             state, fingerprint, version = r["state"], r["fingerprint"][:7], r["version"]
-            if r["fabric_protocol"] < minimum_protocol or version == "?":
+            held = r.get("guardian", {}).get("held")
+            if held:
+                # It rolled back or refused a commit: a sync would not change that, a fix would.
+                state, needs = "held", "a fix"
+                reasons.append(f"{r['name']}: stays on {fingerprint}; rejected {held['commit'][:7]}: {held['reason']}")
+            elif r["fabric_protocol"] < minimum_protocol or version == "?":
                 state, needs = "outdated", target_version
             elif version != target_version:
                 state, needs = "outdated", target_version
@@ -164,6 +171,8 @@ def cmd_status(full: bool) -> int:
                 state, needs = "drifted", "timer"
             else:
                 needs = "current"
+        if not r["err"] and r.get("guardian", {}).get("problem"):
+            reasons.append(f"{r['name']}: {r['guardian']['problem']}")
         counts[state if state in counts else "unknown"] += 1
         clis = ", ".join(r["clis"]) if full else str(len(r["clis"])) + " detected"
         print(f"{r['name']:<22}{version:<10}{fingerprint:<9}{state:<12}{needs:<12}{clis}")
@@ -171,6 +180,8 @@ def cmd_status(full: bool) -> int:
     print()
     summary = "  ".join(f"{k}={v}" for k, v in counts.items() if v)
     print(summary or "no machines")
+    for line in reasons:
+        print("  " + line)
     unhealthy = sum(v for k, v in counts.items() if k not in ("ok", "offline"))
     if unhealthy:
         print("run `wagent sync` to repair reachable drift")

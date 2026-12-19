@@ -2,7 +2,7 @@
 import http.server, json, os, subprocess, tempfile, threading, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-SCRIPT = os.path.join(ROOT, "plugins/skill-management/skills/skill-audit/scripts/pressure-test")
+SCRIPT = os.path.join(ROOT, "plugins/skill-management/skills/fabric-prune/scripts/pressure-test")
 SCENARIO = "---\nexpect: verify\nviolate: ship it\n---\nWhat do you do?\n"
 seen = []
 

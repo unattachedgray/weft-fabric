@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Every machine takes main within the hour, so the commit being pushed first passes the same
+# static check the guardian runs there (a few seconds). Deletions and other branches pass.
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+while read -r _ local_sha remote_ref _; do
+  [ "$remote_ref" = refs/heads/main ] || continue
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+  python3 "$root/scripts/fabric-guardian" check --repo "$root" --commit "$local_sha" >&2
+done

@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""codex PreToolUse hook: thin wrapper over scripts/guard-bash-check (--format codex).
+
+Wired by scripts/wire-guard-hook.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+CHECKER = Path(__file__).resolve().parents[2] / "scripts" / "guard-bash-check"
+os.execv(sys.executable, [sys.executable, str(CHECKER), "--format", "codex"])

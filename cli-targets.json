@@ -95,6 +95,11 @@
           "name": "AMM MCP",
           "check": "scripts/amm-mcp --check codex",
           "apply": "scripts/amm-mcp codex"
+        },
+        {
+          "name": "guard hook",
+          "check": "scripts/wire-guard-hook --check codex",
+          "apply": "scripts/wire-guard-hook codex"
         }
       ]
     },
@@ -130,6 +135,11 @@
           "name": "AMM MCP",
           "check": "scripts/amm-mcp --check gemini",
           "apply": "scripts/amm-mcp gemini"
+        },
+        {
+          "name": "guard hook",
+          "check": "scripts/wire-guard-hook --check gemini",
+          "apply": "scripts/wire-guard-hook gemini"
         }
       ]
     },

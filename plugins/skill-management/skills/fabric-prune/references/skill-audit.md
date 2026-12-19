@@ -1,7 +1,3 @@
----
-name: skill-audit
-description: Periodic maintenance pass over this skills repo — find skills that are stale, unused, superseded by a Claude Code built-in, or that teach the model things it already knows, and retire them. Use when asked to audit/prune/clean up skills, or on a scheduled maintenance check.
----
 # Skill audit
 
 A skills repo silts up. Every skill added is permanent by default, nothing
@@ -129,29 +125,21 @@ done
 
 ### Which skills are actually used
 
-Invocation leaves a trace in the session transcripts, so zero hits over a few
-months is a retirement signal. Match the **invocation**, not the word. A bare `grep` for the skill name hits
-every mention in every transcript — when this was first written, the deleted
-`langchain` skill scored 52 "uses" purely from prose. The Skill tool records
-`"skill":"<name>"`, so match that:
-
 ```bash
-# what has actually been invoked, most-used first
-grep -ho '"skill":"[a-z0-9:-]*"' ~/.claude/projects/*/[0-9a-f]*.jsonl 2>/dev/null |
-  sed 's/.*:"//;s/"//' | sort | uniq -c | sort -rn
-
-# and the inverse — present in the repo, never once invoked
-comm -23 \
-  <(ls -d plugins/*/skills/*/ | xargs -n1 basename | sort -u) \
-  <(grep -ho '"skill":"[a-z0-9:-]*"' ~/.claude/projects/*/[0-9a-f]*.jsonl 2>/dev/null |
-      sed 's/.*:"//;s/"//;s/^.*://' | sort -u)
+wprune skills --days 90 --fleet
 ```
 
-**Check `skillOverrides` first.** `~/.claude/settings.json` switches skills off per name, so a linked skill may be unreachable in Claude Code. Measured 2026-10-30: 31 of 45 linked skills were off, and every one of them correctly scored zero. A zero for a skill that is off carries no information.
+It counts sessions whose tool calls really opened a skill, in Claude, Codex and agy, on every machine
+that answers. How to read the verdicts:
 
-**Keep the scan fast.** Session logs are gigabytes with very long lines. Use `LC_ALL=C grep -F` to filter, `cut -c1-1500` before any regex, and `timeout`. Never run a Python regex over the full logs: one such scan used a core for 55 minutes without finishing, printed nothing because its stdout was buffered, and had to be killed. Use `python3 -u` and print progress.
+- `candidate`: reachable, old enough, no use found. A lead, not a decision.
+- `too new`: younger in this repo than the window.
+- `not ours`: installed by another tool or by hand, so not ours to retire here.
+- `off` in the Claude column: `skillOverrides` switches it off there, so its zero says nothing.
+  Measured 2026-10-30: 31 of 45 linked skills were off, and every one of them scored zero.
+- A machine listed as `no answer` is unknown, not zero.
 
-**Other CLIs need their own measure.** Paths in a session's skill listing are not invocations: `skills/<name>/SKILL.md` appears in nearly every Codex session whether or not the skill ran. On 2026-10-30, `"function_call"` matched only 117 of 5,650 Codex logs and no skill opens, so Codex use is still unmeasured; find its real tool-call format before deleting on Codex evidence.
+Scripts that run a skill's tool directly do not show up, so a skill can matter with no session use.
 
 **Check callers before merging or moving.** Grep `~/dev/weft` for the skill's path. Weft's PDF editor hard-codes `~/.claude/skills/pdf-ops/scripts/pdf_ops.ts` in its permission rules, so that skill cannot move.
 

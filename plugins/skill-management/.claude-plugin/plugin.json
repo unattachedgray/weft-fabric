@@ -1,6 +1,6 @@
 {
   "name": "skill-management",
-  "description": "Discover, create, and propagate Claude Code skills: find-skills (search/install from ecosystem), skill-development (full TDD lifecycle), skill-enhance (propagate a tech across your library).",
+  "description": "fabric-prune: measure and trim what every agent session loads, retire unused skills, and keep a list of measured efficiency tips.",
   "author": {
     "name": "unattachedgray",
     "url": "https://github.com/unattachedgray"

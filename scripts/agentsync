@@ -12,6 +12,9 @@ new-machine installer, the hourly timer, and the manual repair tool.
   agentsync --no-pull    reconcile from the working tree as-is
   agentsync --quiet      only report changes and problems (timer mode)
   agentsync --install-timer   add/refresh the hourly timer (systemd --user or macOS launchd)
+  agentsync --install-guardian   turn on tested updates with rollback here, and point the timer at it
+
+Where the guardian is installed, a run that would pull goes through it (scripts/fabric-guardian).
 
 Exit codes: 0 converged (with or without changes), 1 a step failed.
 """
@@ -34,6 +37,8 @@ PORTABLE = REPO / "principles" / "skills"
 STYLES = REPO / "plugins"
 MANIFEST = REPO / "cli-targets.json"
 RELEASE = REPO / "fabric-release.json"
+GUARDIAN = Path.home() / ".local" / "lib" / "weft-fabric" / "launch"
+GUARDIAN_STATE = Path.home() / ".local" / "state" / "weft" / "guardian.json"
 MACHINE = Path.home() / ".config" / "agents" / "MACHINE.md"
 
 # A non-interactive ssh session gets a minimal PATH, so CLI detection would
@@ -166,6 +171,17 @@ def migrate_repo_links(directory: Path, dry: bool) -> None:
 def repo_fingerprint() -> str:
     head = run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).stdout.strip()
     return head or hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+
+
+def guardian_report() -> dict:
+    """What the updater last decided here: {installed, held, problem, last_good}."""
+    if not GUARDIAN.is_file():
+        return {"installed": False}
+    try:
+        state = json.loads(GUARDIAN_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    return {"installed": True, **{k: state.get(k) for k in ("held", "problem", "last_good")}}
 
 
 def boot_failure(message: str, json_mode: bool) -> int:
@@ -742,7 +758,7 @@ Description=Converge this machine with Weft Fabric
 
 [Service]
 Type=oneshot
-ExecStart={wagent} sync --local --quiet
+ExecStart={command}
 """
 
 TIMER = """[Unit]
@@ -768,10 +784,7 @@ LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
     <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{wagent}</string>
-        <string>sync</string>
-        <string>--local</string>
-        <string>--quiet</string>
+{arguments}
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -791,13 +804,20 @@ LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def timer_command(wagent: Path) -> list[str]:
+    """The guardian's own copy when installed: it has to run even when this repo is broken."""
+    if GUARDIAN.is_file():
+        return [str(GUARDIAN), "run", "--repo", str(REPO), "--quiet", "--timer"]
+    return [str(wagent), "sync", "--local", "--quiet"]
+
+
 def render_launchd_plist(wagent: Path, log: Path, home: Path | None = None) -> str:
     from xml.sax.saxutils import escape as xml_escape
     h = home or Path.home()
     env_path = f"{h}/.local/bin:{h}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     return LAUNCHD_PLIST.format(
         label=xml_escape(LAUNCHD_LABEL),
-        wagent=xml_escape(str(wagent)),
+        arguments="\n".join(f"        <string>{xml_escape(a)}</string>" for a in timer_command(wagent)),
         path=xml_escape(env_path),
         log=xml_escape(str(log)),
     )
@@ -838,7 +858,7 @@ def install_timer() -> int:
     d = Path.home() / ".config" / "systemd" / "user"
     d.mkdir(parents=True, exist_ok=True)
     wagent = REPO / "tools" / "wagent"
-    (d / "weft-fabric-sync.service").write_text(UNIT.format(wagent=wagent), encoding="utf-8")
+    (d / "weft-fabric-sync.service").write_text(UNIT.format(command=" ".join(timer_command(wagent))), encoding="utf-8")
     (d / "weft-fabric-sync.timer").write_text(TIMER, encoding="utf-8")
     run(["systemctl", "--user", "daemon-reload"])
     r = run(["systemctl", "--user", "enable", "--now", "weft-fabric-sync.timer"])
@@ -867,6 +887,7 @@ def main() -> int:
     ap.add_argument("--no-pull", action="store_true", help="skip the git pull")
     ap.add_argument("--quiet", action="store_true", help="only report changes and problems")
     ap.add_argument("--install-timer", action="store_true", help="add/refresh the hourly timer, then exit")
+    ap.add_argument("--install-guardian", action="store_true", help="install tested updates with rollback, then exit")
     args = ap.parse_args()
     if args.check:
         args.dry_run = True
@@ -874,8 +895,14 @@ def main() -> int:
     if args.json:
         args.quiet = True
 
+    if args.install_guardian:
+        r = subprocess.run([sys.executable, str(REPO / "scripts" / "fabric-guardian"), "install", "--repo", str(REPO)])
+        return r.returncode or install_timer()
     if args.install_timer:
         return install_timer()
+    if GUARDIAN.is_file() and not (args.no_pull or args.dry_run or args.json):
+        return subprocess.run([str(GUARDIAN), "run", "--repo", str(REPO)]
+                              + (["--quiet"] if args.quiet else [])).returncode
 
     if not CANON.is_file():
         return boot_failure(f"canonical principles missing: {CANON}", args.json)
@@ -913,6 +940,7 @@ def main() -> int:
             "repo_fingerprint": repo_fingerprint(), "detected_clis": found,
             "missing_clis": skipped, "changes": changed, "notes": notes,
             "errors": problems, "resources": resource_states,
+            "guardian": guardian_report(),
         }, sort_keys=True))
         if problems:
             return 1

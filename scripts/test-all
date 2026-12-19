@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Every test file, four at a time (77 s against 366 s one by one, 2026-12-19). Logs of failures print.
+#   scripts/test-all            all files
+#   scripts/test-all hooks rem  only the files whose name contains one of these words
+set -uo pipefail
+cd "$(dirname "$0")/.."
+logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+files=()
+for f in tests/test_*.py; do
+  if [ $# -eq 0 ]; then files+=("$f"); continue; fi
+  for w in "$@"; do case "$f" in *"$w"*) files+=("$f"); break ;; esac; done
+done
+[ ${#files[@]} -gt 0 ] || { echo "no test file matches" >&2; exit 2; }
+export logs
+printf '%s\n' "${files[@]}" | xargs -P "${JOBS:-4}" -I{} sh -c '
+  n=$(basename "{}" .py)
+  if python3 -m unittest discover -s tests -p "$n.py" >"$logs/$n" 2>&1; then echo "ok    $n"
+  else echo "FAIL  $n"; touch "$logs/$n.failed"; fi'
+bad=0
+for f in "$logs"/*.failed; do [ -e "$f" ] || continue; bad=1; echo "--- $(basename "$f" .failed)"; tail -40 "${f%.failed}"; done
+exit $bad

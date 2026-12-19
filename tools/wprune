@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""wprune — measure what every agent session pays for, and which skills earn their place.
+
+  wprune measure                  size of the always-loaded text for each CLI, against the last rows
+  wprune measure --if-due DAYS    the same for the timer: silent unless DAYS have passed; files one
+                                  shared task when the text has grown by more than 10%
+  wprune skills [--days 90]       sessions that really opened each skill: Claude, Codex, agy
+  wprune skills --fleet           the same, added up over every machine that answers
+  (both take --json)
+
+It reads and counts. It never edits or deletes: the fabric-prune skill holds the judgment.
+Only numbers are kept, in ~/.local/state/weft/prune.jsonl.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+REPO = Path(__file__).resolve().parents[1]
+LEDGER = HOME / ".local" / "state" / "weft" / "prune.jsonl"
+MESH = HOME / ".config" / "agents" / "mesh.json"
+SKILL_DIRS = {"claude": HOME / ".claude/skills", "codex": HOME / ".codex/skills", "agy": HOME / ".gemini/config/skills"}
+CLAUDE_CUT = 1536   # Claude Code cuts each description here
+GROWTH = 1.10
+AUDIT = 12          # a session that opens more skills than this is reviewing them, not using them
+OPENED = re.compile(rb"skills/(?:[\w.-]+/)*(?:([\w-]+)|\{([\w,-]+)\})/SKILL\.md")
+INVOKED = re.compile(rb'"name":\s*"Skill".{0,200}?"skill":\s*"([\w:-]+)"')
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def imported(path: Path, seen: set | None = None) -> int:
+    """Bytes of a CLAUDE.md with its @imports."""
+    seen = set() if seen is None else seen
+    real = path.expanduser().resolve()
+    if real in seen:
+        return 0
+    seen.add(real)
+    text = read(real)
+    total = len(text.encode())
+    for name in re.findall(r"^@(\S+)\s*$", text, re.M):
+        target = Path(name).expanduser()
+        total += imported(target if target.is_absolute() else real.parent / target, seen)
+    return total
+
+
+def overrides() -> set:
+    try:
+        rows = json.loads(read(HOME / ".claude/settings.json") or "{}").get("skillOverrides", {})
+        return {k for k, v in rows.items() if v == "off"}
+    except (ValueError, AttributeError):
+        return set()
+
+
+def described(folder: Path) -> dict:
+    """{skill: length of its description}, the part that sits in every session."""
+    out = {}
+    for file in sorted(folder.glob("*/SKILL.md")):
+        m = re.search(r"^description:\s*(.*?)(?=^[\w-]+:|^---)", read(file), re.S | re.M)
+        out[file.parent.name] = len(m.group(1).strip()) if m else 0
+    return out
+
+
+def sizes() -> dict:
+    out, machine = {}, HOME / ".config/agents/MACHINE.md"
+    files = {"claude": HOME / ".claude/CLAUDE.md", "codex": HOME / ".codex/AGENTS.md", "agy": HOME / ".gemini/AGENTS.md"}
+    off = overrides()
+    for cli, path in files.items():
+        if not path.is_file():
+            continue
+        rows = described(SKILL_DIRS[cli])
+        if cli == "claude":
+            rows = {k: min(v, CLAUDE_CUT) for k, v in rows.items() if k not in off}
+        # Codex and agy are told to read MACHINE.md first, so it is part of their cost as well.
+        text = imported(path) if cli == "claude" else len(read(path).encode()) + len(read(machine).encode())
+        out[cli] = {"instructions": text, "skills": len(rows), "descriptions": sum(rows.values())}
+    return out
+
+
+def history() -> list:
+    rows = []
+    for line in read(LEDGER).splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def total(row: dict) -> int:
+    return sum(v["instructions"] + v["descriptions"] for v in row["clis"].values())
+
+
+def measure(due: float | None, as_json: bool) -> int:
+    rows = history()
+    if due is not None and rows and time.time() - rows[-1]["at"] < due * 86400:
+        return 0
+    row = {"at": int(time.time()), "clis": sizes()}
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with open(LEDGER, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    # Compare with the leanest of the last rows having the same CLIs, so slow growth shows too.
+    same = [r for r in rows[-12:] if set(r["clis"]) == set(row["clis"])]
+    best = min(same, key=total) if same else None
+    if as_json:
+        print(json.dumps({**row, "best": best}))
+        return 0
+    if due is None:
+        print(f"{'CLI':<8}{'INSTRUCTIONS':>13}{'SKILLS':>8}{'DESCRIPTIONS':>14}   about tokens per session")
+        for cli, v in row["clis"].items():
+            print(f"{cli:<8}{v['instructions']:>13,}{v['skills']:>8}{v['descriptions']:>14,}"
+                  f"   {(v['instructions'] + v['descriptions']) // 4:,}")
+        if best:
+            print(f"total {total(row):,} bytes; leanest recent row {total(best):,} on "
+                  f"{time.strftime('%Y-%m-%d', time.localtime(best['at']))}")
+    elif best and total(row) > GROWTH * total(best):
+        tool, title = shutil.which("wtask") or str(HOME / ".local/bin/wtask"), f"Always-loaded text grew on {socket.gethostname().split('.')[0]}"
+        try:
+            if title not in subprocess.run([tool, "list"], capture_output=True, text=True, timeout=30).stdout:
+                subprocess.run([tool, "add", f"{title}: {total(best):,} to {total(row):,} bytes. Run the fabric-prune skill",
+                                "--priority", "low"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- skill use
+
+def logs(cli: str, days: float) -> list:
+    """Session logs of the window that mention a skill at all (grep first: the logs are gigabytes)."""
+    root, pattern = {"claude": (HOME / ".claude/projects", "*.jsonl"),
+                     "codex": (HOME / ".codex/sessions", "*.jsonl"),
+                     "agy": (HOME / ".gemini/antigravity-cli/brain", "transcript_full.jsonl")}[cli]
+    if not root.is_dir():
+        return []
+    cut, found = time.time() - days * 86400, []
+    for path in root.rglob(pattern):
+        try:
+            if path.stat().st_mtime >= cut:
+                found.append(str(path))
+        except OSError:
+            continue
+    hits = []
+    for i in range(0, len(found), 500):
+        r = subprocess.run(["grep", "-laF", "-e", "SKILL.md", "-e", '"Skill"', "--", *found[i:i + 500]],
+                           capture_output=True, env={**os.environ, "LC_ALL": "C"})
+        hits += r.stdout.decode(errors="replace").splitlines()
+    return [len(found)] + hits
+
+
+def opened(cli: str, line: bytes) -> set:
+    """Skills this log line really opens. A listing of paths in a message is not a use."""
+    names: set = set()
+    if cli == "claude":
+        if b'"tool_use"' not in line:
+            return names
+        names |= {m.split(b":")[-1] for m in INVOKED.findall(line)}
+        if b"SKILL.md" not in line:
+            return names
+    elif cli == "codex":
+        if b"SKILL.md" not in line or not re.search(rb'"type":\s*"(?:custom_tool_call|function_call|local_shell_call)"', line[:4000]):
+            return names
+    elif b"SKILL.md" not in line or b'"tool_calls"' not in line:
+        return names
+    for one, many in OPENED.findall(line):
+        names |= {one} if one else set(many.split(b","))
+    return names
+
+
+def usage(days: float) -> dict:
+    out: dict = {}
+    for cli in SKILL_DIRS:
+        files = logs(cli, days)
+        counts, last = collections.Counter(), {}
+        for path in files[1:]:
+            seen: set = set()
+            try:
+                with open(path, "rb") as fh:
+                    for line in fh:
+                        if b"SKILL.md" in line or b'"Skill"' in line:
+                            seen |= opened(cli, line)
+                when = int(os.path.getmtime(path))
+            except OSError:
+                continue
+            if len(seen) > AUDIT:
+                continue
+            for name in seen:
+                key = name.decode()
+                counts[key] += 1
+                last[key] = max(last.get(key, 0), when)
+        out[cli] = {"sessions": files[0] if files else 0, "counts": dict(counts), "last": last}
+    return out
+
+
+def born(name: str) -> float:
+    """When the skill entered the repo. A young skill with no uses proves nothing."""
+    for base in ("plugins/*/skills", "principles/skills"):
+        for path in REPO.glob(f"{base}/{name}/SKILL.md"):
+            r = subprocess.run(["git", "-C", str(REPO), "log", "--follow", "--format=%at", "--", str(path.relative_to(REPO))],
+                               capture_output=True, text=True)
+            return float((r.stdout.split() or ["0"])[-1])
+    return 0.0
+
+
+def remote(days: float) -> dict:
+    """Usage on the other machines that answer. Silence is reported, not counted as zero."""
+    try:
+        mesh = json.loads(read(MESH))
+    except ValueError:
+        return {}
+    out = {}
+    for name in sorted(set(mesh.get("members", {})) - {mesh.get("self")}):
+        try:
+            r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", name,
+                                f"bash -c 'python3 ~/dev/weft-fabric/tools/wprune skills --json --days {days:g}'"],
+                               capture_output=True, text=True, timeout=300)
+            out[name] = json.loads(r.stdout)["usage"]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            out[name] = None
+    return out
+
+
+def skills(days: float, fleet: bool, as_json: bool) -> int:
+    machines = {"here": usage(days)}
+    if as_json and not fleet:
+        print(json.dumps({"usage": machines["here"]}))
+        return 0
+    if fleet:
+        machines.update(remote(days))
+    off, lengths = overrides(), {}
+    for folder in SKILL_DIRS.values():
+        lengths.update(described(folder))
+    ours = {p.parent.name for base in ("plugins/*/skills/*", "principles/skills/*") for p in REPO.glob(base + "/SKILL.md")}
+    table = []
+    for name in sorted(lengths):
+        n, last = {c: 0 for c in SKILL_DIRS}, 0
+        for use in machines.values():
+            for cli, data in (use or {}).items():
+                n[cli] += data["counts"].get(name, 0)
+                last = max(last, data["last"].get(name, 0))
+        if any(n.values()):
+            verdict = "used"
+        elif name not in ours:
+            verdict = "not ours"
+        elif time.time() - born(name) < days * 86400:
+            verdict = "too new"
+        else:
+            verdict = "candidate"
+        table.append({"skill": name, **n, "last": last, "off_in_claude": name in off, "chars": lengths[name], "verdict": verdict})
+    table.sort(key=lambda r: (r["verdict"] != "used", r["verdict"], -(r["claude"] + r["codex"] + r["agy"]), r["skill"]))
+    if as_json:
+        print(json.dumps({"skills": table}))
+        return 0
+    for name, use in machines.items():
+        print(f"{name}: " + ("no answer; its use is unknown" if use is None else
+                             ", ".join(f"{cli} {d['sessions']} sessions" for cli, d in use.items())))
+    print(f"\n{'SKILL':<30}{'CLAUDE':>7}{'CODEX':>7}{'AGY':>6}  {'LAST':<12}{'CHARS':>6}  VERDICT")
+    for r in table:
+        day = time.strftime("%Y-%m-%d", time.localtime(r["last"])) if r["last"] else "-"
+        claude = "off" if r["off_in_claude"] and not r["claude"] else r["claude"]
+        print(f"{r['skill']:<30}{claude:>7}{r['codex']:>7}{r['agy']:>6}  {day:<12}{r['chars']:>6}  {r['verdict']}")
+    print("\n`candidate` means no use found, not useless: read the fabric-prune skill before retiring one.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="action", required=True)
+    m = sub.add_parser("measure")
+    m.add_argument("--if-due", type=float, metavar="DAYS")
+    s = sub.add_parser("skills")
+    s.add_argument("--days", type=float, default=90)
+    s.add_argument("--fleet", action="store_true")
+    for p in (m, s):
+        p.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    return measure(a.if_due, a.json) if a.action == "measure" else skills(a.days, a.fleet, a.json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -358,6 +358,13 @@ run through one CLI-neutral checker, `scripts/guard-bash-check` (calling
 - **Claude Code:** `hooks/claude/guard-bash` (`--format claude`) and
   `hooks/claude/session-brief`, wired into `~/.claude/settings.json` by
   `scripts/claude-wire-hooks` (a `post` adapter in `cli-targets.json`).
+- **Codex:** `hooks/codex/guard-bash` (`--format codex`) in `~/.codex/hooks.json`, and
+  **agy:** `hooks/agy/guard-bash` (`--format agy`) in `~/.gemini/config/hooks.json`, both wired by
+  `scripts/wire-guard-hook` only where the guardian is installed (FLEET.md, *Automatic rollback*).
+  Neither can ask: Codex runs the command anyway, and agy's `force_ask` did not stop a headless run
+  (measured 2026-12-19, codex 0.179 and agy 1.6.1). So `ask` becomes a refusal that tells the agent to
+  get the owner's confirmation. Codex runs a new hook only after the owner approves it once with
+  `/hooks`, and stores that approval by position, so ours goes last in the file.
 - **Pete (Pi):** `~/dev/pete/lib/bash_guard.mjs` invoked from `pete.ts`'s
   `tool_call` handler (`--format raw`).
 - **DeepSeek Harness (`dsh`):** `hooks/dsh/guard-bash.mjs` Cordis plugin
@@ -375,9 +382,9 @@ run through one CLI-neutral checker, `scripts/guard-bash-check` (calling
 | Check the docs before every commit | `guard-bash-check` runs `scripts/commit-checks docs` and hands the model the pages that name a changed file |
 | Run `wtask brief` once | `hooks/claude/session-brief` runs it at Claude Code session start |
 
-Codex, Gemini and Cursor have no pre-tool hook. **Do not delete the prose
-rule because the hook exists**: for those CLIs the sentence is the only
-implementation, and pattern-based checks can always be bypassed by an unknown
+Cursor has no pre-tool hook here, machines without the guardian have none for Codex and agy,
+and every one of these hooks fails open if it crashes. **Do not delete the prose rule because the
+hook exists**: in those places the sentence is the only implementation, and pattern-based checks can always be bypassed by an unknown
 wrapper. This repo's own `hooks/pre-commit` runs the secret scan and the TTY
 lint for every CLI and for people.
 
@@ -441,7 +448,7 @@ git commit && git push
   `bash scripts/deploy-principles.sh`.
 
 A skill that sets a rule an agent could skip also ships a `pressure/` scenario that fails
-without it: `skill-audit`'s `scripts/pressure-test`. `validate-skills.py` rejects a `SKILL.md` at
+without it: `fabric-prune`'s `scripts/pressure-test`. `validate-skills.py` rejects a `SKILL.md` at
 20,000 bytes or more, because compaction cuts it there; the four older skills past that limit
 are ratcheted in `SIZE_BASELINE` and may only shrink.
 
@@ -451,14 +458,13 @@ Delete it — git holds the history. Do not create a `deprecated/` folder; that
 just means auditing the graveyard too. **Before deleting, check §2**: confirm it
 is redundant on every CLI, not just the one you happen to be running in.
 
-The periodic maintenance pass is the `skill-audit` skill, which ships the
-detection commands (size/bundling inventory, broken internal references,
-duplicate-under-a-different-name, and genuine invocation counts). Its companion
-`flywheel-audit` decides what to *adopt*. Intake and pruning.
+The periodic maintenance pass is the `fabric-prune` skill (it absorbed `skill-audit` on
+2026-12-19). It covers skills and everything else that loads into each session. `tools/wprune`
+does the measuring, and `flywheel-audit` is its mirror: that one decides what to *adopt*.
 
 One trap it records: measuring usage by grepping the skill name across
-transcripts is wrong — a deleted filler skill scored 52 "uses" from prose
-mentions alone. The Skill tool writes `"skill":"<name>"`; match that.
+transcripts is wrong. A deleted filler skill scored 52 "uses" from prose
+mentions alone. `wprune skills` counts tool calls instead.
 
 ## 6. Things that were broken and are load-bearing now
 

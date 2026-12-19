@@ -3,9 +3,10 @@
 
 Turns enforceable rules from principles/AGENTS.md (and AGENTS.local-model.md)
 into deterministic checks that run before a shell command executes, across
-Claude Code, Pete (Pi), DSH, OpenCode, and Hermes:
+Claude Code, Codex, Antigravity (agy), Pete (Pi), DSH, OpenCode, and Hermes:
 
-  desktop capture   -> ask (requires fresh owner confirmation every time)
+  desktop capture   -> ask (requires fresh owner confirmation every time);
+                       deny in Codex and agy, which do not stop reliably on "ask"
   sudo              -> deny when sudo needs a password (no TTY in agent bash)
   git commit        -> deny on credential-like added lines (commit-checks secrets)
                        and emit stale-docs context (commit-checks docs)
@@ -13,12 +14,15 @@ Claude Code, Pete (Pi), DSH, OpenCode, and Hermes:
 Input:
   stdin JSON: {"command": "...", "cwd": "..."}
               or {"tool_name": "...", "tool_input": {"command": "..."}, "cwd": "..."}
+              or {"toolCall": {"name": "run_command", "args": {"CommandLine": "..."}}, "cwd": "..."}
   or CLI args: --command "..." [--cwd "..."]
 
 Output (--format):
   raw    (default): {"decision": "deny"|"ask"|null, "reason": "...", "context": "..."}
                     (empty stdout when nothing fires)
   claude:           Claude Code PreToolUse hookSpecificOutput JSON
+  codex:            the same JSON, with deny in place of ask
+  agy:              {"decision": "deny", "reason": ...}
   hermes:           Hermes pre_tool_call JSON ({"action": "block"|"approve", "message": ...})
 
 Unparseable input passes through untouched (exit 0, empty stdout): this is a
@@ -173,7 +177,18 @@ def emit(result: dict[str, str], fmt: str) -> int:
     reason = result.get("reason", "")
     context = result.get("context", "")
 
-    if fmt == "claude":
+    if fmt in ("codex", "agy") and decision == "ask":
+        # Measured 2026-12-19: Codex reports "ask" as unsupported and runs the command; agy ran a
+        # force_ask command in a headless session. Only deny stops either of them.
+        decision = "deny"
+        reason += " This CLI cannot ask, so it is blocked here: the owner can run it, or approve it in Claude Code."
+
+    if fmt == "agy":
+        if decision:
+            print(json.dumps({"decision": decision, "reason": reason}))
+        return 0  # no context field before a tool call, so the docs reminder stays a prose rule
+
+    if fmt in ("claude", "codex"):
         out: dict[str, str] = {"hookEventName": "PreToolUse"}
         if decision:
             out["permissionDecision"] = decision
@@ -209,6 +224,10 @@ def read_input(args: argparse.Namespace) -> tuple[str | None, str]:
         if tool_name and tool_name not in ("terminal", "bash", "shell"):
             return None, os.getcwd()
 
+    call = data.get("toolCall")
+    if isinstance(call, dict) and isinstance(call.get("args"), dict):  # agy
+        data = {"command": call["args"].get("CommandLine"), "cwd": call["args"].get("Cwd") or data.get("cwd")}
+
     command = data.get("command")
     if not isinstance(command, str):
         tool_input = data.get("tool_input")
@@ -225,7 +244,7 @@ def read_input(args: argparse.Namespace) -> tuple[str | None, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="CLI-neutral pre-execution shell command guard.")
-    ap.add_argument("--format", choices=("raw", "claude", "hermes"), default="raw")
+    ap.add_argument("--format", choices=("raw", "claude", "codex", "agy", "hermes"), default="raw")
     ap.add_argument("--command", help="Command string (otherwise read JSON from stdin)")
     ap.add_argument("--cwd", help="Working directory for git commit checks")
     args = ap.parse_args()

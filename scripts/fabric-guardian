@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""fabric-guardian: take a new Fabric commit only if this machine still works with it.
+
+The hourly timer runs an installed COPY of this file (~/.local/lib/weft-fabric/), because a
+commit that breaks wagent or agentsync would otherwise break the tool that has to undo it.
+Standard library only, Python 3.9+.
+
+  fabric-guardian run --repo DIR [--quiet] [--timer]   fetch, test, apply, test again, or roll back
+  fabric-guardian check --repo DIR --commit REV        static check of one commit, changes nothing
+  fabric-guardian install --repo DIR                   install or refresh the copy
+  fabric-guardian status                               print the state file
+  fabric-guardian self-test
+
+A rejected commit is never retried; any newer commit is tested afresh, so pushing a fix is
+enough. A tree with uncommitted or unpushed work is never reset. FLEET.md, "Automatic rollback".
+Exit codes: 0 fine, 1 a problem was reported or a commit was rejected.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import urlparse
+
+HOME = Path.home()
+LIB = HOME / ".local" / "lib" / "weft-fabric"
+STATE_DIR = HOME / ".local" / "state" / "weft"
+STATE = STATE_DIR / "guardian.json"
+LAUNCHER = """#!/bin/sh
+# Runs the installed guardian, or the previous one when the current copy is broken.
+d=$(dirname "$0")
+if python3 "$d/guardian" self-test >/dev/null 2>&1; then exec python3 "$d/guardian" "$@"; fi
+exec python3 "$d/guardian.prev" "$@"
+"""
+CRITICAL = ("tools/wagent", "scripts/agentsync", "scripts/guard-bash-check", "scripts/fabric-guardian")
+# Files the adapters edit. They belong to the CLIs, which write to them at any time, so a copy goes
+# back only when the new commit left the file unreadable. The old agentsync repairs its own entries.
+CONFIGS = (".claude/settings.json", ".claude.json", ".claude/CLAUDE.md", ".codex/config.toml",
+           ".codex/hooks.json", ".gemini/config/mcp_config.json", ".gemini/config/hooks.json", ".gitconfig")
+KEEP_REJECTED = 20
+
+
+class Rejected(Exception):
+    """The commit fails on this machine."""
+
+
+def sh(cmd: list, timeout: float = 60, **kw) -> subprocess.CompletedProcess:
+    """Run a command; a timeout or a missing program is a normal failed result."""
+    kw.setdefault("stdin", subprocess.DEVNULL if "input" not in kw else None)
+    if "input" in kw:
+        kw.pop("stdin")
+    try:
+        return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout:.0f}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def git(repo: Path, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    return sh(["git", "-C", repo, *args], timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def rev(repo: Path, name: str) -> str:
+    return git(repo, "rev-parse", "--verify", "-q", name + "^{commit}").stdout.strip()
+
+
+def last_line(r: subprocess.CompletedProcess) -> str:
+    return ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1][:200]
+
+
+# ---------------------------------------------------------------- state
+
+def load() -> dict:
+    try:
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())  # `pending` has to survive a power cut
+    os.replace(tmp, STATE)
+
+
+# ---------------------------------------------------------------- checks
+
+def script_errors(tree: Path) -> dict:
+    """{relative path: error} for every shipped script this machine's interpreters cannot parse."""
+    errors = {}
+    for top in ("tools", "scripts", "hooks"):
+        for path in sorted((tree / top).rglob("*")):
+            if not path.is_file() or path.is_symlink() or "__pycache__" in path.parts:
+                continue
+            raw = path.read_bytes()
+            first = raw.split(b"\n", 1)[0]
+            name = path.relative_to(tree).as_posix()
+            if path.suffix == ".py" or (first.startswith(b"#!") and b"python" in first):
+                try:
+                    compile(raw, name, "exec", dont_inherit=True)
+                except (SyntaxError, ValueError) as exc:
+                    errors[name] = f"{type(exc).__name__}: {exc}"
+            elif path.suffix == ".sh" or (first.startswith(b"#!") and first.split(b"/")[-1].split()[-1:] in ([b"sh"], [b"bash"])):
+                r = sh(["bash", "-n", path])
+                if r.returncode:
+                    errors[name] = last_line(r)
+    return errors
+
+
+def sensor(tree: Path) -> set:
+    """Errors from `agentsync --check --json`. Rejects when the sensor itself does not work."""
+    r = sh([sys.executable, tree / "scripts" / "agentsync", "--check", "--json"], timeout=120)
+    try:
+        report = json.loads(r.stdout)
+        if report.get("protocol") != 1:
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise Rejected(f"agentsync --check gives no valid report ({last_line(r)})")
+    if not report.get("fabric_version"):
+        raise Rejected("agentsync cannot start: " + "; ".join(report.get("errors", []))[:200])
+    return {e.replace(str(tree), "REPO") for e in report.get("errors", [])}
+
+
+def guard_answers(tree: Path) -> None:
+    """Known answers from the Bash guard. One that refuses everything would lock out every agent."""
+    checker = tree / "scripts" / "guard-bash-check"
+    cases = (("ls -la", False), ("git status && echo done", False),
+             ("gnome-screenshot -f /tmp/x.png", True), ("sudo true", True))
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp) / "sudo"
+        fake.write_text("#!/bin/sh\nexit 1\n")  # the answer must not depend on a cached password
+        fake.chmod(0o755)
+        env = {**os.environ, "PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+        for fmt in ("raw", "claude", "codex", "agy"):
+            for command, stops in cases:
+                if fmt == "agy":
+                    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}, "cwd": tmp}
+                else:
+                    payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": tmp}
+                r = sh([sys.executable, checker, "--format", fmt], timeout=15, env=env, input=json.dumps(payload))
+                if r.returncode == 2 and "invalid choice" in r.stderr and fmt in ("codex", "agy"):
+                    break  # a commit from before this format existed
+                stopped = any(f'"{word}"' in r.stdout for word in ("deny", "ask"))
+                if r.returncode or stopped != stops:
+                    did = last_line(r) if r.returncode else ("stops" if stopped else "lets through")
+                    raise Rejected(f"guard ({fmt}): {did} `{command}`")
+
+
+def static_check(tree: Path, base: Path | None) -> None:
+    errors = script_errors(tree)
+    known = script_errors(base) if base else {}
+    for name, error in errors.items():
+        if name in CRITICAL or name not in known:
+            raise Rejected(f"{name} does not parse here: {error}"[:300])
+    for name in CRITICAL[:3]:
+        if not os.access(tree / name, os.X_OK):
+            raise Rejected(f"{name} is missing or not executable")
+    new = sensor(tree) - (sensor(base) if base else set())
+    if new and base:
+        raise Rejected("new sync errors: " + "; ".join(sorted(new))[:300])
+    guard_answers(tree)
+
+
+def dangling(repo: Path) -> set:
+    """Links into the repo that lead nowhere."""
+    found = set()
+    try:
+        clis = json.loads((repo / "cli-targets.json").read_text(encoding="utf-8")).get("clis", [])
+    except (OSError, ValueError):
+        raise Rejected("cli-targets.json is unreadable")
+    places = [HOME / ".local" / "bin"]
+    for cli in clis:
+        for key in ("instructions", "skills_dir"):
+            if cli.get(key):
+                places.append(Path(os.path.expandvars(cli[key])))
+    for place in places:
+        entries = place.iterdir() if place.is_dir() and not place.is_symlink() else [place]
+        for p in entries:
+            if p.is_symlink() and not p.exists() and str(repo) in os.path.realpath(p):
+                found.add(str(p))
+    return found
+
+
+def online(url: str) -> bool:
+    """Can this machine reach the remote's host at all? A local path is always reachable."""
+    if "://" not in url and ":" in url and not url.startswith("/"):
+        host, port = url.split("@")[-1].split(":")[0], 22
+    else:
+        parsed = urlparse(url)
+        host, port = parsed.hostname, parsed.port or {"ssh": 22, "http": 80}.get(parsed.scheme, 443)
+    if not host:
+        return True
+    try:
+        socket.create_connection((host, port), timeout=10).close()
+        return True
+    except OSError:
+        return False
+
+
+def fetch_error(repo: Path) -> str:
+    """Why this machine cannot fetch, or empty when it can or is merely offline."""
+    for wait in (0, 3, 10):
+        time.sleep(wait)
+        r = git(repo, "ls-remote", "origin", "HEAD", timeout=30)
+        if r.returncode == 0:
+            return ""
+    return last_line(r) if online(git(repo, "config", "--get", "remote.origin.url").stdout.strip()) else ""
+
+
+def live_check(repo: Path, known: dict, can_fetch: bool) -> None:
+    r = sh([sys.executable, repo / "tools" / "wagent", "version"])
+    if r.returncode:
+        raise Rejected(f"wagent does not start: {last_line(r)}")
+    new = sensor(repo) - known["errors"]
+    if new:
+        raise Rejected("new sync errors: " + "; ".join(sorted(new))[:300])
+    broken = dangling(repo) - known["dangling"]
+    if broken:
+        raise Rejected("broken links: " + ", ".join(sorted(broken))[:300])
+    guard_answers(repo)
+    if can_fetch:
+        error = fetch_error(repo)
+        if error:
+            raise Rejected(f"this machine can no longer fetch updates: {error}")
+
+
+def baseline(repo: Path) -> dict:
+    """What is already wrong before the update, so that the new commit is not blamed for it."""
+    try:
+        errors = sensor(repo)
+    except Rejected:
+        errors = set()
+    try:
+        links = dangling(repo)
+    except Rejected:
+        links = set()
+    return {"errors": errors, "dangling": links}
+
+
+def export(repo: Path, commit: str, into: Path) -> Path:
+    into.mkdir(parents=True)
+    r = subprocess.run(["git", "-C", str(repo), "archive", commit], capture_output=True, timeout=120)
+    if r.returncode:
+        raise RuntimeError("git archive failed: " + r.stderr.decode(errors="replace").strip()[:200])
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+        tar.extractall(into)  # our own repository's tree
+    return into
+
+
+def check_commit(repo: Path, commit: str, base: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="weft-fabric-") as tmp:
+        tree = export(repo, commit, Path(tmp) / "new")
+        static_check(tree, export(repo, base, Path(tmp) / "old") if base else None)
+
+
+# ---------------------------------------------------------------- apply and undo
+
+def readable(path: Path) -> bool:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            json.loads(raw)
+        elif path.suffix == ".toml" and sys.version_info >= (3, 11):
+            import tomllib
+            tomllib.loads(raw)
+        return bool(raw.strip())
+    except (OSError, ValueError):
+        return False
+
+
+def git_configs(repo: Path) -> dict:
+    """The two files that decide whether this clone can fetch: {saved name: path}."""
+    own = Path(git(repo, "rev-parse", "--git-path", "config").stdout.strip() or ".git/config")
+    return {"clone-config": own if own.is_absolute() else repo / own, ".gitconfig": HOME / ".gitconfig"}
+
+
+def copy_configs(repo: Path, into: Path) -> None:
+    shutil.copy2(git_configs(repo)["clone-config"], into / "clone-config")
+    for name in CONFIGS:
+        path = HOME / name
+        if path.is_file() and readable(path):
+            target = into / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
+def restore_configs(saved: Path) -> list:
+    back = []
+    for name in CONFIGS:
+        if (saved / name).is_file() and not readable(HOME / name):
+            tmp = (HOME / name).with_name((HOME / name).name + ".guardian-tmp")
+            shutil.copy2(saved / name, tmp)
+            os.replace(tmp, HOME / name)
+            back.append(name)
+    return back
+
+
+def converge(repo: Path, flags: list) -> subprocess.CompletedProcess:
+    r = sh([sys.executable, repo / "scripts" / "agentsync", "--no-pull", *flags], timeout=600)
+    if r.stdout:
+        print(r.stdout, end="")
+    if r.stderr:
+        print(r.stderr, end="", file=sys.stderr)
+    return r
+
+
+def clean(repo: Path) -> bool:
+    r = git(repo, "status", "--porcelain")
+    return r.returncode == 0 and not r.stdout.strip()
+
+
+def undo(repo: Path, old: str, new: str, saved: Path, flags: list) -> str:
+    """Back to `old`. Returns a problem, or an empty string."""
+    if rev(repo, "HEAD") != old:
+        if rev(repo, "HEAD") != new or not clean(repo):
+            return "someone changed the clone during the update, so it was left as it is"
+        r = git(repo, "reset", "--keep", old)
+        if r.returncode:
+            return f"could not return to {old[:7]}: {last_line(r)}"
+    back = restore_configs(saved)
+    converge(repo, flags)
+    if fetch_error(repo):  # the way to a fix must stay open, or this machine is lost
+        for name, path in git_configs(repo).items():
+            if (saved / name).is_file():
+                shutil.copy2(saved / name, path)
+                back.append(name)
+        error = fetch_error(repo)
+        if error:
+            return f"{old[:7]} is back but cannot fetch: {error}"
+    if back:
+        print("guardian: restored files: " + ", ".join(back))
+    try:
+        sensor(repo)
+        guard_answers(repo)
+    except Rejected as exc:
+        return f"{old[:7]} is back but not healthy: {exc}"
+    return ""
+
+
+def file_task(commit: str, text: str) -> None:
+    """One shared task for each bad commit, whichever machine sees it first."""
+    if os.environ.get("WEFT_GUARDIAN_NO_TASK"):
+        return
+    tool = shutil.which("wtask") or str(HOME / ".local" / "bin" / "wtask")
+    if commit[:7] in sh([tool, "list"], timeout=30).stdout:
+        return
+    sh([tool, "add", f"Weft Fabric commit {commit[:7]} failed on {socket.gethostname().split('.')[0]}: {text}"[:300],
+        "--priority", "high"], timeout=30)
+
+
+def reject(state: dict, commit: str, reason: str, stage: str) -> None:
+    rows = [r for r in state.get("rejected", []) if r["commit"] != commit]
+    rows.append({"commit": commit, "reason": reason, "stage": stage, "at": int(time.time())})
+    state["rejected"] = rows[-KEEP_REJECTED:]
+    state.pop("pending", None)
+    save(state)
+    print(f"guardian: rejected {commit[:7]} ({stage}): {reason}", file=sys.stderr)
+    file_task(commit, reason)
+
+
+def run(repo: Path, flags: list) -> int:
+    state = load()
+    state["repo"] = str(repo)
+    saved = STATE_DIR / "guardian-saved"
+    head, rejected = rev(repo, "HEAD"), {r["commit"]: r for r in state.get("rejected", [])}
+
+    pending = state.get("pending")
+    if pending:  # a crash or power cut in the middle of an update
+        print(f"guardian: the update to {pending['to'][:7]} was interrupted; returning to {pending['from'][:7]}")
+        problem = undo(repo, pending["from"], pending["to"], saved, flags)
+        shutil.rmtree(saved, ignore_errors=True)
+        if problem:
+            state["problem"] = problem
+            state.pop("pending")
+            save(state)
+            print("guardian: " + problem, file=sys.stderr)
+            return 1
+        tries = state.setdefault("interrupted", {})
+        tries[pending["to"]] = tries.get(pending["to"], 0) + 1
+        if tries[pending["to"]] >= 2:
+            reject(state, pending["to"], "the update was interrupted twice", "apply")
+            return 1
+        state.pop("pending")
+        save(state)
+        head = rev(repo, "HEAD")
+
+    fetched = git(repo, "fetch", "--quiet", timeout=120)
+    upstream = rev(repo, "@{u}")
+    can_fetch = fetched.returncode == 0
+    if not can_fetch:
+        print(f"guardian: no update check ({last_line(fetched)})")
+    state.update(checked_at=int(time.time()), held=None, note="")
+
+    same = upstream == head
+    behind = not same and git(repo, "merge-base", "--is-ancestor", head, upstream).returncode == 0
+    if not same and (not behind or not clean(repo)):
+        state["note"] = "unpublished work here; no update taken"
+        print("guardian: " + state["note"])
+    if not behind or not clean(repo):
+        converge(repo, flags)
+        # Work in progress or a commit made here: say whether it works, never undo it.
+        if state.get("last_good") != head:
+            try:
+                static_check(repo, None)
+                live_check(repo, baseline(repo), can_fetch)
+                state.update(last_good=head if clean(repo) else state.get("last_good"), problem="")
+            except Rejected as exc:
+                state["problem"] = str(exc)
+                save(state)
+                print(f"guardian: this machine is not healthy on {head[:7]}: {exc}", file=sys.stderr)
+                file_task(head, str(exc))
+                return 1
+        save(state)
+        return 0
+
+    if upstream in rejected:
+        state["held"] = {"commit": upstream, "reason": rejected[upstream]["reason"]}
+        save(state)
+        converge(repo, flags)
+        print(f"guardian: staying on {head[:7]}; {upstream[:7]} was rejected: {rejected[upstream]['reason']}")
+        return 0
+
+    try:
+        check_commit(repo, upstream, head)
+    except Rejected as exc:
+        state["held"] = {"commit": upstream, "reason": str(exc)}
+        reject(state, upstream, str(exc), "before applying")
+        return 1
+
+    known = baseline(repo)
+    shutil.rmtree(saved, ignore_errors=True)
+    saved.mkdir(parents=True, mode=0o700)  # the copies can hold credentials
+    copy_configs(repo, saved)
+    state["pending"] = {"from": head, "to": upstream, "at": int(time.time())}
+    save(state)
+    reason = ""
+    r = git(repo, "merge", "--ff-only", "--quiet", upstream)
+    if r.returncode:
+        reason = f"fast-forward failed: {last_line(r)}"
+    else:
+        print(f"guardian: updated {head[:7]} -> {upstream[:7]}")
+        r = converge(repo, flags)
+        if r.returncode not in (0, 1) or "Traceback (most recent call last)" in r.stderr:
+            reason = f"agentsync failed: {last_line(r)}"
+        else:
+            try:
+                live_check(repo, known, can_fetch)
+                unreadable = [n for n in CONFIGS if (saved / n).is_file() and not readable(HOME / n)]
+                if unreadable:
+                    reason = "left unreadable: " + ", ".join(unreadable)
+            except Rejected as exc:
+                reason = str(exc)
+    if reason:
+        problem = undo(repo, head, upstream, saved, flags)
+        shutil.rmtree(saved, ignore_errors=True)
+        state.update(problem=problem, held={"commit": upstream, "reason": reason})
+        reject(state, upstream, reason, "after applying")
+        print("guardian: " + (problem or f"back on {head[:7]}, which works"), file=sys.stderr)
+        return 1
+    shutil.rmtree(saved, ignore_errors=True)
+    state.pop("pending")
+    state.update(last_good=upstream, problem="", interrupted={})
+    save(state)
+    install(repo)
+    return 0
+
+
+# ---------------------------------------------------------------- install
+
+def write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.chmod(0o755)
+    os.replace(tmp, path)
+
+
+def install(repo: Path) -> int:
+    """Install or refresh the copy. The one it replaces stays beside it as guardian.prev."""
+    source = repo / "scripts" / "fabric-guardian"
+    if sh([sys.executable, source, "self-test"]).returncode:
+        print("guardian: the new guardian fails its self-test; keeping the installed one", file=sys.stderr)
+        return 1
+    LIB.mkdir(parents=True, exist_ok=True)
+    text, current, prev = source.read_text(encoding="utf-8"), LIB / "guardian", LIB / "guardian.prev"
+    old = current.read_text(encoding="utf-8") if current.is_file() else ""
+    if old != text:
+        write(prev, old or text)
+        write(current, text)
+        print(f"guardian: installed in {LIB}")
+    if not (LIB / "launch").is_file() or (LIB / "launch").read_text(encoding="utf-8") != LAUNCHER:
+        write(LIB / "launch", LAUNCHER)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="action", required=True)
+    for name in ("run", "check", "install"):
+        p = sub.add_parser(name)
+        p.add_argument("--repo", required=True, type=Path)
+        if name == "run":
+            p.add_argument("--quiet", action="store_true")
+            p.add_argument("--timer", action="store_true", help="also run the small hourly chores")
+        if name == "check":
+            p.add_argument("--commit", default="HEAD")
+    sub.add_parser("status")
+    sub.add_parser("self-test")
+    a = ap.parse_args()
+    if a.action == "self-test":
+        return 0
+    if a.action == "status":
+        print(json.dumps(load(), indent=1, sort_keys=True))
+        return 0
+    repo = a.repo.expanduser().resolve()
+    if a.action == "install":
+        return install(repo)
+    if a.action == "check":
+        commit = rev(repo, a.commit)
+        if not commit:
+            print(f"no such commit: {a.commit}", file=sys.stderr)
+            return 1
+        base = git(repo, "merge-base", commit, "@{u}").stdout.strip()
+        try:
+            check_commit(repo, commit, base)
+        except Rejected as exc:
+            print(f"✗ {commit[:7]} would be rejected by every machine like this one: {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ {commit[:7]} passes the guardian's static check")
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "guardian.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("guardian: another sync is running")
+            return 0
+        rc = run(repo, ["--quiet"] if a.quiet else [])
+    if a.timer:
+        sh([sys.executable, repo / "tools" / "wremote", "vault-heal", "--quiet"], timeout=300)
+        sh([sys.executable, repo / "tools" / "wprune", "measure", "--if-due", "7"], timeout=120)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

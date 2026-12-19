@@ -272,6 +272,53 @@ class LocalModelGuardTests(unittest.TestCase):
             )
             self.assertEqual((hermes_other.returncode, hermes_other.stdout), (0, ""))
 
+    def test_codex_and_agy_never_answer_ask(self):
+        for cli, payload in (
+            ("codex", lambda c: {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": "/"}),
+            ("agy", lambda c: {"toolCall": {"name": "run_command", "args": {"CommandLine": c}}, "cwd": "/"}),
+        ):
+            def answer(command):
+                return subprocess.run([str(ROOT / "hooks" / cli / "guard-bash")], input=json.dumps(payload(command)),
+                                      capture_output=True, text=True, check=True).stdout
+            self.assertEqual(answer("ls -la"), "")
+            out = json.loads(answer("grim /tmp/a.png"))
+            got = out if cli == "agy" else out["hookSpecificOutput"]
+            self.assertEqual(got.get("decision") or got.get("permissionDecision"), "deny")
+            self.assertIn("Claude Code", got.get("reason") or got.get("permissionDecisionReason"))
+
+    def test_guard_hook_wiring_keeps_other_entries_and_waits_for_the_guardian(self):
+        wire = ROOT / "scripts" / "wire-guard-hook"
+        theirs = {"hooks": [{"type": "command", "command": "echo orca"}]}
+        files = {"codex": (".codex/hooks.json", {"hooks": {"PreToolUse": [theirs]}}),
+                 "gemini": (".gemini/config/hooks.json", {"orca-status": {"Stop": [{"command": "echo orca"}]}})}
+        for cli, (name, before) in files.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                def call(*args):
+                    return subprocess.run([str(wire), *args, cli], env=dict(os.environ, HOME=tmp),
+                                          capture_output=True, text=True)
+                path = Path(tmp) / name
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(before))
+                self.assertEqual(call("--check").returncode, 0)
+                self.assertEqual(json.loads(path.read_text()), before)   # no guardian here, no guard
+                launch = Path(tmp) / ".local/lib/weft-fabric/launch"
+                launch.parent.mkdir(parents=True)
+                launch.write_text("")
+                self.assertEqual(call("--check").returncode, 1)
+                self.assertIn("changed:", call().stdout)
+                self.assertEqual(call("--check").returncode, 0)
+                self.assertEqual(call().stdout, "")                       # idempotent
+                data = json.loads(path.read_text())
+                if cli == "codex":
+                    self.assertEqual(data["hooks"]["PreToolUse"][0], theirs)  # Codex trust is by position
+                    self.assertEqual(len(data["hooks"]["PreToolUse"]), 2)
+                    self.assertIn("/hooks", call().stderr)
+                else:
+                    self.assertEqual(data["orca-status"], before["orca-status"])
+                path.write_text("{ broken")
+                self.assertEqual(call().returncode, 2)
+                self.assertEqual(path.read_text(), "{ broken")
+
     def test_cli_targets_instructions_source_is_valid(self):
         manifest = json.loads((ROOT / "cli-targets.json").read_text(encoding="utf-8"))
         by_name = {c["name"]: c for c in manifest["clis"]}

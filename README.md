@@ -122,7 +122,7 @@ Plugins use commit-SHA versioning — every push to this repo bumps the version 
 | [`review`](plugins/review/) | 3 | Code quality, security review and security audit, for CLIs without built-ins. |
 | [`sculta`](plugins/sculta/skills/sculta/SKILL.md) | 1 | Parametric 3D assets, mesh inspection, previews and export. The launcher uses Node 18+ and npm on first use. |
 | [`skill-detectors`](plugins/skill-detectors/) | 1 + hooks | Surfaces context-conditional skills automatically — SessionStart emits `SKILL_SIGNAL` markers from disk state, UserPromptSubmit emits `SKILL_SIGNAL_CANDIDATE` markers from chat content. See [Skill detectors](#skill-detectors). |
-| [`skill-management`](plugins/skill-management/) | 1 | The periodic skill audit. |
+| [`skill-management`](plugins/skill-management/) | 1 | `fabric-prune`: the periodic pass that trims always-loaded text, retires skills and collects measured efficiency tips. |
 | [`universal-modder`](plugins/universal-modder/) | 9 | Game recon, repair, modding, cross-game mechanic ports, asset pipelines and field notes. |
 | [`website-cloner`](plugins/website-cloner/) | 1 | Rebuild a website from a reference, with its tooling. |
 
