@@ -92,7 +92,7 @@ Each detector is a shell script invoked via `bash` (no exec-bit dependency). It 
 - Exit `0` with no output when no signal applies (the common case).
 - Print one or more lines, each starting with `SKILL_SIGNAL ` followed by a single-line JSON object, when a signal applies.
 - Be cheap (target < 100ms). Cap `find` depths, prune `node_modules`, etc.
-- Honor `SKILL_DETECTOR_SCOPE` env var (colon-separated roots; default: `$HOME/dev`).
+- Honor `SKILL_DETECTOR_SCOPE` env var (colon-separated roots; default: `$HOME/dev`). A root itself is a folder of projects, not a project: `code-graph.sh` stays silent there.
 
 Signal schema:
 
