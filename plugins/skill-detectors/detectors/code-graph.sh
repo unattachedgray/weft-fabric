@@ -34,7 +34,11 @@ cwd="$PWD"
 in_scope=false
 IFS=':' read -ra _roots <<< "$SCOPE_ROOTS"
 for root in "${_roots[@]}"; do
-  case "$cwd" in "$root"|"$root"/*) in_scope=true; break ;; esac
+  # WHY: the scope root holds many projects; it is not one. MEASURED 2026-12-20: ~/dev
+  # (an empty Git repo above ~50 projects and reference trees) was offered a Graphify build
+  # over 188,000 files, worded as "a few minutes".
+  [ "$cwd" = "$root" ] && exit 0
+  case "$cwd" in "$root"/*) in_scope=true; break ;; esac
 done
 $in_scope || exit 0
 git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || exit 0
