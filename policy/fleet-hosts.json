@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "note": "One source for where batch work may run and how much (FLEET.md, 'Placement and load limits'). wfarm reads it for any host named here, AMM's fleet work view reads it for caps and temperature limits, and `wfarm place N` answers from it with live load. The live rule: a machine takes at most min(workers, 90% of its threads minus the other work already running), and no new job while its CPU is at its temperature limit (90% of critical). Hosts are filled in rank order. GPU work is placed by AMM (`/api/fleet/place`), which reads VRAM and GPU state; `tags` here only route wfarm jobs that need a GPU.",
+  "hosts": {
+    "sd": {
+      "rank": 1,
+      "hostname": "cyberpp-ubuntu",
+      "threads": 6,
+      "workers": 5,
+      "tags": ["gpu", "cuda"],
+      "gpu": "RTX 3090 (250 W limit)",
+      "role": "First choice for CPU batch; AMM GPU peer; weft standby."
+    },
+    "work": {
+      "rank": 2,
+      "hostname": "julgmkwork",
+      "threads": 16,
+      "workers": 14,
+      "wrap": ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=800%", "--"],
+      "temp_limit_c": 85.5,
+      "tags": ["igpu"],
+      "gpu": "integrated Radeon 660M/680M",
+      "role": "Second choice for CPU batch. The 800% quota is its heat limit: uncapped, one worker passes 90 C; with it 14 workers peaked at 80 C (2026-12-18)."
+    },
+    "venge": {
+      "rank": 3,
+      "hostname": "venge-ubuntu",
+      "threads": 30,
+      "workers": 8,
+      "wrap": ["hostlease", "heavy", "--name", "wfarm", "--"],
+      "temp_limit_c": 90,
+      "tags": ["gpu", "cuda"],
+      "gpu": "RTX 4090 (405 W cap)",
+      "role": "Owner host: Busanjin, AMM hub, Weft. Batch only under hostlease heavy, so rk2-governor and playtests can see and freeze it."
+    },
+    "alienware": {
+      "rank": 4,
+      "hostname": "cachyos-m15r7",
+      "threads": 20,
+      "workers": 8,
+      "wrap": ["clamshell-wake-guard", "run", "--"],
+      "tags": ["gpu", "cuda"],
+      "gpu": "RTX 3080 Laptop",
+      "wake": ["wagent", "wake", "alienware"],
+      "wake_for": ["gpu"],
+      "role": "GPU overflow; sleeps when idle. Woken only for GPU jobs that sd and venge cannot take; takes CPU jobs only while already awake."
+    },
+    "macbook": {
+      "rank": 5,
+      "hostname": "Mac",
+      "threads": 8,
+      "workers": 7,
+      "tags": [],
+      "role": "The owner's laptop: last choice. Never a Busanjin worker."
+    }
+  }
+}

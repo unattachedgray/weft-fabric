@@ -50,14 +50,35 @@ or a Wine server), a busy_check succeeds, or ~/.config/wfarm/busy exists. A busy
 no new jobs, and after busy_move_s its running jobs get a second copy elsewhere.
 When the coordinator's own machine is offline (clim's verdict), it makes no calls and waits.
 
+Fleet policy (2026-12-21). A host named in policy/fleet-hosts.json (or given "fleet": NAME)
+takes its ssh route, slots (the policy's workers), wrap, tags, wake, wake_for and temperature
+limit from there; whatever the spec sets wins, and a spec "fleet": false ignores the policy.
+Hosts fill in the policy's rank order.
+
+Live headroom (default on; "live": false or WFARM_LIVE=0 turns it off). Each poll also reads
+the host's threads, how busy its CPU is over one second (everything on it, not only our jobs)
+and its CPU temperature. A host then takes at most min(slots, 90% of its threads minus what
+is busy), and no new job while its CPU is at its limit ("temp_limit_c", else 90% of the
+sensor's critical value) until it is 3 C under it.
+
+Tail copies (default on; "tail_copies": false). Once the queue is empty, a free host runs a
+second copy of a job that would finish sooner there (by the per-host median job time of
+this run), or that has run 1.5 times its usual time; never on a host measured slower.
+
+  wfarm place [N] [--needs gpu] [--hosts a,b]   where N workers fit now, from the policy
+                                                and a live reading of every host (JSON)
+
 Jobs must be safe to run twice, and should write outputs under a name no other job uses.
 Each job sees WFARM_HOST, WFARM_JOB, WFARM_SLOTS and the host's "env".
 """
+import concurrent.futures
 import json
 import os
 from pathlib import Path
 import shlex
 import signal
+import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -87,12 +108,108 @@ def offline():
     return bool(q.get('offline_since'))
 
 
+# --- the fleet policy: one source for caps, wrappers, temperature limits and order ------------
+SAFE_SHARE = 0.9  # FLEET.md: each machine runs at most 90% of what is safe
+POLICY_KEYS = ('wrap', 'wake', 'wake_for', 'tags', 'temp_limit_c', 'threads', 'rank')
+
+
+def fleet_policy():
+    """policy/fleet-hosts.json beside this tool (WFARM_FLEET overrides); {} when absent."""
+    path = Path(os.environ.get('WFARM_FLEET') or Path(__file__).resolve().parents[1] / 'policy' / 'fleet-hosts.json')
+    try:
+        return json.loads(path.read_text()).get('hosts') or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def this_hostname():
+    return socket.gethostname().split('.')[0]
+
+
+def with_policy(name, spec, policy):
+    """A spec host named in the fleet policy (or with "fleet": NAME) gets its route, cap, wrapper,
+    tags, wake and temperature limit from there. Anything the spec sets itself wins."""
+    p = policy.get(spec.get('fleet') or name)
+    if not p:
+        return spec
+    out = dict(spec)
+    if not out.get('local') and not out.get('ssh'):
+        if p.get('hostname') == this_hostname():
+            out['local'] = True
+        else:
+            out['ssh'] = [spec.get('fleet') or name]
+    if 'slots' not in out and p.get('workers') is not None:
+        out['slots'] = p['workers']
+    for k in POLICY_KEYS:
+        if k in p and k not in out:
+            out[k] = p[k]
+    return out
+
+
+# Live load: threads, the busy share of the CPU over one second (everything on the machine,
+# not only our jobs), CPU package temperature and its critical value (millidegrees, or "-").
+LOAD_PROBE = r'''if [ -n "${WFARM_FAKE_LOAD_DIR:-}" ] && [ -f "$WFARM_FAKE_LOAD_DIR/$WFARM_HOST" ]; then
+  echo "LOAD $(cat "$WFARM_FAKE_LOAD_DIR/$WFARM_HOST")"
+else
+  n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+  if [ -r /proc/stat ]; then
+    s1=$(head -1 /proc/stat); sleep 1; s2=$(head -1 /proc/stat)
+    u=$(printf '%s\n%s\n' "$s1" "$s2" | awk '{t=0; for(i=2;i<=NF;i++) t+=$i; idle=$5+$6; if(NR==1){t1=t;i1=idle} else {dt=t-t1; printf "%.3f", (dt>0 ? (dt-(idle-i1))/dt : 0)}}')
+  else
+    u=$(top -l 2 -n 0 -s 1 2>/dev/null | awk '/CPU usage/{a=$3; b=$5} END{gsub("%","",a); gsub("%","",b); printf "%.3f", (a+b)/100}')
+  fi
+  t=-; c=-
+  for d in /sys/class/hwmon/hwmon*; do
+    case "$(cat "$d/name" 2>/dev/null)" in k10temp|coretemp|zenpower|cpu_thermal)
+      t=$(cat "$d/temp1_input" 2>/dev/null || echo -); c=$(cat "$d/temp1_crit" 2>/dev/null || echo -); break;; esac
+  done
+  echo "LOAD $n ${u:-0} $t $c"
+fi
+'''
+
+
+def parse_load(out):
+    """{threads, busy (cores in use), temp_c, limit_c} from a LOAD line, or None."""
+    for ln in out.splitlines():
+        p = ln.split()
+        if len(p) >= 3 and p[0] == 'LOAD':
+            try:
+                n, share = max(1, int(p[1])), float(p[2])
+            except ValueError:
+                return None
+            num = lambda s: float(s) / 1000 if s.replace('.', '', 1).isdigit() else None  # noqa: E731
+            temp, crit = (num(p[3]) if len(p) > 3 else None), (num(p[4]) if len(p) > 4 else None)
+            return dict(threads=n, busy=round(share * n, 2), temp_c=temp,
+                        crit_c=crit, at=now())
+    return None
+
+
+def cpu_room(load, workers, ours, temp_limit=None, hot=False):
+    """How many more jobs a machine takes now: at most `workers` in all, and no more than fit under
+    90% of its threads with everything already running counted; none while it is at its
+    temperature limit (once hot, it takes jobs again 3 C below the limit). Returns (room, hot)."""
+    free = max(0, workers - ours)
+    if not load:
+        return free, hot
+    limit = temp_limit or (SAFE_SHARE * load['crit_c'] if load.get('crit_c') else None)
+    if limit and load.get('temp_c') is not None:
+        hot = load['temp_c'] >= (limit - 3 if hot else limit)
+    else:
+        hot = False
+    if hot:
+        return 0, True
+    return max(0, min(free, int(SAFE_SHARE * load['threads'] - load['busy']))), False
+
+
 class Host:
     def __init__(self, name, spec):
         self.name = name
         self.spec = spec
         self.local = bool(spec.get('local'))
         self.slots = int(spec.get('slots') or 1)
+        self.rank = spec.get('rank', 100)
+        self.temp_limit = spec.get('temp_limit_c')
+        self.wake_for = set(spec.get('wake_for') or [])
         self.dir = spec.get('dir') or '.'
         self.tags = set(spec.get('tags') or [])
         # Routes in order of preference: the main one, then "alt" ones (e.g. through another host).
@@ -209,12 +326,14 @@ BUSY_PROBE = r'''b=""
 '''
 
 
-def poll_script(host, name, ids, busy_extra=''):
+def poll_script(host, name, ids, busy_extra='', live=False):
     rd = remote_run_dir(host, name)
     lines = [f'WFARM_HOST={shlex.quote(host.name)}', BUSY_PROBE.strip()]
     if busy_extra:
         lines.append(f'[ -z "$b" ] && ( {busy_extra} ) >/dev/null 2>&1 && b="busy_check"')
     lines.append('[ -n "$b" ] && echo "BUSY $b"')
+    if live:
+        lines.append(LOAD_PROBE.strip())
     if ids:
         lines += [f'cd {rd} 2>/dev/null || {{ echo WFARM-NODIR; echo WFARM-POLLED; exit 0; }}',
                   f'for i in {" ".join(map(str, ids))}; do',
@@ -244,7 +363,10 @@ class Farm:
         self.name = spec['name']
         self.dir = Path(run_dir)
         self.log = log
-        self.hosts = {n: Host(n, h) for n, h in spec['hosts'].items()}
+        policy = fleet_policy() if spec.get('fleet', True) is not False else {}
+        self.hosts = {n: Host(n, with_policy(n, h, policy)) for n, h in spec['hosts'].items()}
+        # Live headroom (load and temperature) limits each host below its slots; "live": false turns it off.
+        self.live = bool(spec.get('live', os.environ.get('WFARM_LIVE', '1') != '0'))
         local = [h for h in self.hosts.values() if h.local]
         self.local_dir = Path(os.path.expanduser(spec.get('local_dir') or (local[0].dir if local else '.')))
         self.state_path = self.dir / 'state.json'
@@ -260,7 +382,7 @@ class Farm:
         for n in self.hosts:
             self.state['hosts'].setdefault(n, {})
             for k, v in dict(status='new', fails=0, note='', synced=False, probed=0, woken=0, unpulled=0, busy='', busy_since=0,
-                                 to_kill=[], losers=False).items():
+                                 to_kill=[], losers=False, load=None, hot=False).items():
                 self.state['hosts'][n].setdefault(k, v)
         for j in self.state['jobs']:  # state files from before "runs"
             j.setdefault('needs', [])
@@ -286,7 +408,12 @@ class Farm:
         """Reach, sync and check one host; True when it is ready for jobs."""
         hs = self.hs(h)
         hs['probed'] = now()
-        rc, _, err = h.sh(f'mkdir -p {h.dir}/.wfarm/{self.name} && echo ok', timeout=60)
+        script = f'mkdir -p {h.dir}/.wfarm/{self.name} && echo ok\n'
+        if self.live:
+            script = f'WFARM_HOST={shlex.quote(h.name)}\n{script}{LOAD_PROBE}'
+        rc, out, err = h.sh(script, timeout=60)
+        if rc == 0 and self.live:
+            hs['load'] = parse_load(out) or hs.get('load')
         if rc != 0:
             new = 'asleep' if h.spec.get('wake') and hs['status'] in ('new', 'asleep') else 'unreachable'
             if hs['status'] != new:
@@ -342,8 +469,11 @@ class Farm:
                 self.prepare_host(h)
             elif hs['status'] == 'asleep':
                 mine = [j for j in queued if self.eligible(j, h)]
-                room = sum(max(0, o.slots - len(self.running_on(o.name))) for o in self.hosts.values()
-                           if self.hs(o)['status'] == 'ready' and any(self.eligible(j, o) for j in mine))
+                if h.wake_for:  # e.g. alienware: woken for GPU jobs only
+                    mine = [j for j in mine if set(j.get('needs') or []) & h.wake_for]
+                room = sum(self.room(o) for o in self.hosts.values()
+                           if self.hs(o)['status'] == 'ready' and not self.hs(o)['busy']
+                           and any(self.eligible(j, o) for j in mine))
                 if len(mine) > room and now() - hs['woken'] >= int(self.spec.get('wake_every_s', 900)):
                     hs['woken'] = now()
                     self.say(f'{h.name}: waking ({len(mine)} jobs waiting for it)')
@@ -380,18 +510,64 @@ class Farm:
             j['tried'].append(h.name)
             j['log'] = (os.path.expanduser(f'{remote_run_dir(h, self.name)}/{j["id"]}.log') if h.local
                         else str(self.dir / 'hosts' / h.name / f'{j["id"]}.log'))
-            if extra:
+            if extra == 'tail':
+                self.say(f'job {j["id"]}: tail copy on {h.name} (it runs long on {j["runs"][0]["host"]}; '
+                         f'the first copy to finish counts)')
+            elif extra:
                 self.say(f'job {j["id"]}: extra run on {h.name} while its host is unreachable')
         if rc != 0 and not started:
             self.host_failed(h, f'launch failed: {err.strip()[:120]}')
 
+    def room(self, h):
+        """Jobs this host takes now: its slots, cut to its live headroom (cpu_room) when live."""
+        hs = self.hs(h)
+        ours = len(self.running_on(h.name))
+        if not self.live:
+            return max(0, h.slots - ours)
+        free, hot = cpu_room(hs.get('load'), h.slots, ours, h.temp_limit, hs.get('hot', False))
+        if hot != hs.get('hot', False):
+            t = (hs.get('load') or {}).get('temp_c')
+            t = f'{t:.0f} C' if t is not None else 'no reading'
+            self.say(f'{h.name}: CPU at its temperature limit ({t}); no new jobs until it cools'
+                     if hot else f'{h.name}: cooled ({t}); takes jobs again')
+            hs['hot'] = hot
+        return free
+
+    def tail_copies(self, h, free):
+        """With the queue empty, a free host runs a second copy of a job that will likely finish sooner
+        here: it would take longer to finish where it runs than a whole run takes here, or it has
+        run 1.5 times its usual time there. Never on a host measured slower than the job's own."""
+        done = [j for j in self.state['jobs'] if j['status'] == 'done' and j.get('ended') and j.get('started')]
+        if len(done) < 3:
+            return []
+        per = {}
+        for j in done:
+            per.setdefault(j['host'], []).append(j['ended'] - j['started'])
+        med = {k: statistics.median(v) for k, v in per.items()}
+        typical = statistics.median(j['ended'] - j['started'] for j in done)
+        mine = med.get(h.name)
+        out = []
+        running = [j for j in self.state['jobs'] if j['status'] == 'running' and len(j['runs']) == 1
+                   and j['runs'][0]['host'] != h.name and self.eligible(j, h)]
+        for j in sorted(running, key=lambda j: j['runs'][0]['started']):
+            if len(out) >= free:
+                break
+            theirs = med.get(j['runs'][0]['host'], typical)
+            age = now() - j['runs'][0]['started']
+            sooner = mine is not None and theirs - age > mine * 1.1
+            straggler = age >= 1.5 * max(theirs, 1) and (mine is None or mine <= theirs)
+            if sooner or straggler:
+                out.append(j)
+        return out
+
     def dispatch(self):
         ready = {n for n, st in self.state['hosts'].items() if st['status'] == 'ready' and not st['busy']}
         orphan_s = int(self.spec.get('orphan_s', 900))
-        for h in self.hosts.values():
+        order = list(self.hosts)
+        for h in sorted(self.hosts.values(), key=lambda h: (h.rank, order.index(h.name))):
             if h.name not in ready:
                 continue
-            free = h.slots - len(self.running_on(h.name))
+            free = self.room(h)
             if free <= 0:
                 continue
             # A retried job goes to a host it has not tried, while another eligible host is ready.
@@ -415,6 +591,12 @@ class Farm:
                      and self.eligible(j, h)][:free]
             if extra:
                 self.launch(h, extra, extra=True)
+                continue
+            # The end of a batch: a free host may finish a long-running job sooner than its own host.
+            if self.spec.get('tail_copies', True) and not any(j['status'] == 'queued' for j in self.state['jobs']):
+                tail = self.tail_copies(h, free)
+                if tail:
+                    self.launch(h, tail, extra='tail')
         self.save()
 
     def stuck(self, run, ready, orphan_s):
@@ -441,12 +623,14 @@ class Farm:
             if hs['status'] != 'ready':
                 continue
             jobs = self.running_on(h.name)
-            rc, out, err = h.sh(poll_script(h, self.name, [j['id'] for j in jobs], self.spec.get('busy_check', '')),
-                                timeout=90)
+            rc, out, err = h.sh(poll_script(h, self.name, [j['id'] for j in jobs], self.spec.get('busy_check', ''),
+                                            live=self.live), timeout=90)
             if 'WFARM-POLLED' not in out:
                 self.host_failed(h, f'poll failed: {err.strip()[:120]}')
                 continue
             hs['fails'] = 0
+            if self.live:
+                hs['load'] = parse_load(out) or hs.get('load')
             busy = next((ln[5:].strip() for ln in out.splitlines() if ln.startswith('BUSY ')), '')
             if busy != hs['busy']:
                 self.say(f'{h.name}: busy ({busy}); new jobs go elsewhere' if busy else f'{h.name}: free again')
@@ -582,6 +766,12 @@ def summary(state, run_dir=None):
             ph['copies_to_stop'] = hs['to_kill']
         if hs.get('busy'):
             ph['busy'] = hs['busy']
+        ld = hs.get('load')
+        if ld:
+            ph['load'] = f'{ld["busy"]:g} of {ld["threads"]} threads busy' + (
+                f', CPU {ld["temp_c"]:.0f} C' if ld.get('temp_c') is not None else '')
+        if hs.get('hot'):
+            ph['hot'] = True
     failed = []
     for j in jobs:
         if j['status'] != 'failed' or len(failed) >= 5:
@@ -663,6 +853,66 @@ def cmd_stop(run):
     return cmd_status(run)
 
 
+def probe_fleet_host(name, p):
+    """One reading of a fleet-policy host: reachable, busy, live load and room. Never raises."""
+    row = dict(rank=p.get('rank', 100), workers=p.get('workers') or 0, tags=sorted(p.get('tags') or []))
+    try:
+        h = Host(name, with_policy(name, {'dir': '.'}, {name: p}))
+    except ValueError as exc:
+        return dict(row, status='error', note=str(exc), room=0)
+    script = (f'WFARM_HOST={shlex.quote(name)}\n{BUSY_PROBE}[ -n "$b" ] && echo "BUSY $b"\n'
+              f'{LOAD_PROBE}echo WFARM-POLLED\n')
+    rc, out, err = h.sh(script, timeout=30)
+    if 'WFARM-POLLED' not in out:
+        return dict(row, status='asleep' if p.get('wake') else 'unreachable', note=err.strip()[:120], room=0)
+    busy = next((ln[5:].strip() for ln in out.splitlines() if ln.startswith('BUSY ')), '')
+    load = parse_load(out)
+    room, hot = cpu_room(load, row['workers'], 0, p.get('temp_limit_c'))
+    row.update(status='busy' if busy else ('hot' if hot else 'ready'), room=0 if busy else room)
+    if busy:
+        row['busy'] = busy
+    if load:
+        row.update(threads=load['threads'], busy_threads=load['busy'], temp_c=load['temp_c'])
+    if p.get('wrap'):
+        row['wrap'] = p['wrap']
+    return row
+
+
+def cmd_place(argv):
+    """`wfarm place [N] [--needs gpu,...] [--hosts a,b]`: where N single-thread workers fit now,
+    filled in policy rank order. JSON: place {host: workers}, unplaced, and each host's reading."""
+    want, needs, only = 0, set(), None
+    it = iter(argv)
+    for a in it:
+        if a.isdigit():
+            want = int(a)
+        elif a == '--needs':
+            needs = {x for x in next(it, '').split(',') if x}
+        elif a == '--hosts':
+            only = {x for x in next(it, '').split(',') if x}
+        else:
+            sys.exit(f'wfarm place: unknown argument {a!r}')
+    policy = fleet_policy()
+    if not policy:
+        sys.exit('wfarm place: no fleet policy (policy/fleet-hosts.json)')
+    names = [n for n in policy if (only is None or n in only) and needs <= set(policy[n].get('tags') or [])]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        rows = dict(zip(names, pool.map(lambda n: probe_fleet_host(n, policy[n]), names)))
+    place, left = {}, want
+    for n in sorted(rows, key=lambda n: rows[n]['rank']):
+        k = min(rows[n]['room'], left)
+        if k > 0:
+            place[n] = k
+            left -= k
+    out = dict(want=want, needs=sorted(needs), place=place, unplaced=left, hosts=rows)
+    wakeable = [n for n, r in rows.items() if r['status'] == 'asleep'
+                and (not policy[n].get('wake_for') or needs & set(policy[n]['wake_for']))]
+    if left and wakeable:
+        out['wake'] = {n: policy[n]['wake'] for n in wakeable}
+    print(json.dumps(out, indent=1))
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(__doc__.strip())
@@ -672,7 +922,9 @@ def main(argv):
         return cmd_run(rest[0], '--detach' in rest[1:])
     if sub in ('status', 'wait', 'pull', 'stop') and rest:
         return dict(status=cmd_status, wait=cmd_wait, pull=cmd_pull, stop=cmd_stop)[sub](rest[0])
-    sys.exit('usage: wfarm run SPEC.json [--detach] | wait RUN | status RUN | pull RUN | stop RUN')
+    if sub == 'place':
+        return cmd_place(rest)
+    sys.exit('usage: wfarm run SPEC.json [--detach] | wait RUN | status RUN | pull RUN | stop RUN | place [N]')
 
 
 if __name__ == '__main__':
