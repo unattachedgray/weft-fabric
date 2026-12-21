@@ -121,6 +121,8 @@ tools/            symlinked into ~/.local/bin by agentsync
                   in the loop: fills each host's slots, retries elsewhere, resumes after a
                   crash, rsyncs outputs back; `wfarm wait` returns one summary. Hosts that
                   go offline or get busy (game, playtest) keep their jobs and rejoin later
+                  Caps, order and heat limits come from policy/fleet-hosts.json, cut to
+                  live CPU headroom each poll; `wfarm place N` says where N workers fit now
   hostlease       `hostlease heavy -- CMD` runs batch work in a freezable scope;
                   `hostlease quiet -- CMD` freezes it while a timing measurement runs
                   (safety thaw timer; config ~/.config/hostlease.json)
