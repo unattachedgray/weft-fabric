@@ -28,7 +28,7 @@ class WfarmTest(unittest.TestCase):
                 "jobs": [f"echo $WFARM_HOST > out-{i}.txt" for i in range(4)] + ["echo nope; exit 5"],
             }
             Path(a, "spec.json").write_text(json.dumps(spec))
-            env = dict(os.environ, HOME=tmp, WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_FLEET=str(Path(tmp, "no-policy.json")))  # no clim offline verdict under this HOME
+            env = dict(os.environ, HOME=tmp, WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_HUB="off", WFARM_FLEET=str(Path(tmp, "no-policy.json")))  # no clim offline verdict under this HOME
             res = subprocess.run([sys.executable, WFARM, "run", "spec.json"], cwd=a, env=env,
                                  capture_output=True, text=True, timeout=120)
             self.assertEqual(res.returncode, 1, res.stderr)
@@ -69,7 +69,7 @@ class WfarmTest(unittest.TestCase):
                 "pull": ["out/**"], "local_dir": str(local),
             }
             Path(tmp, "spec.json").write_text(json.dumps(spec))
-            env = dict(os.environ, HOME=tmp, WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_FLEET=str(Path(tmp, "no-policy.json")), FAKE_SSH_LOG=str(log),
+            env = dict(os.environ, HOME=tmp, WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_HUB="off", WFARM_FLEET=str(Path(tmp, "no-policy.json")), FAKE_SSH_LOG=str(log),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             res = subprocess.run([sys.executable, WFARM, "run", "spec.json"], cwd=tmp, env=env,
                                  capture_output=True, text=True, timeout=180)
@@ -111,7 +111,7 @@ class WfarmRegroupTest(unittest.TestCase):
         (bin_dir / "ssh").write_text(FAKE_SSH)
         (bin_dir / "ssh").chmod(0o755)
         env = dict(os.environ, HOME=tmp, FAKE_SSH_LOG=str(Path(tmp, "ssh.log")), FAKE_DOWN=str(down),
-                   WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_FLEET=str(Path(tmp, "no-policy.json")), PATH=f"{bin_dir}:{os.environ['PATH']}")
+                   WFARM_BUSY_PROBE="flags", WFARM_LIVE="0", WFARM_HUB="off", WFARM_FLEET=str(Path(tmp, "no-policy.json")), PATH=f"{bin_dir}:{os.environ['PATH']}")
         return down, env
 
     def run_spec(self, tmp, spec, env):

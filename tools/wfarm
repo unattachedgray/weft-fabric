@@ -65,8 +65,13 @@ Tail copies (default on; "tail_copies": false). Once the queue is empty, a free 
 second copy of a job that would finish sooner there (by the per-host median job time of
 this run), or that has run 1.5 times its usual time; never on a host measured slower.
 
-  wfarm place [N] [--needs gpu] [--hosts a,b]   where N workers fit now, from the policy
-                                                and a live reading of every host (JSON)
+  wfarm place [N] [--needs gpu] [--hosts a,b]   where N workers fit now (JSON): the compute
+                                                hub's answer, else the policy and a live
+                                                reading of every host
+
+Compute hub (AMM on venge, /api/fleet/cpu; WFARM_HUB sets the URL, "off" or spec "hub": false
+disables). Each round a run reports the workers it runs on policy hosts and takes no more than
+the hub's "more" for each; its lease is released when the run finishes. No hub: local rule only.
 
 Jobs must be safe to run twice, and should write outputs under a name no other job uses.
 Each job sees WFARM_HOST, WFARM_JOB, WFARM_SLOTS and the host's "env".
@@ -82,6 +87,8 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10',
             '-o', 'ServerAliveCountMax=3']
@@ -132,7 +139,7 @@ def with_policy(name, spec, policy):
     p = policy.get(spec.get('fleet') or name)
     if not p:
         return spec
-    out = dict(spec)
+    out = dict(spec, _policy=True)
     if not out.get('local') and not out.get('ssh'):
         if p.get('hostname') == this_hostname():
             out['local'] = True
@@ -201,10 +208,25 @@ def cpu_room(load, workers, ours, temp_limit=None, hot=False):
     return max(0, min(free, int(SAFE_SHARE * load['threads'] - load['busy']))), False
 
 
+def hub_call(path, body, timeout=5):
+    """POST to the compute hub (AMM on venge; WFARM_HUB overrides, "off" disables); None on any failure."""
+    base = os.environ.get('WFARM_HUB', 'http://127.0.0.1:8765')
+    if base == 'off':
+        return None
+    try:
+        req = urllib.request.Request(base.rstrip('/') + path, data=json.dumps(body).encode(),
+                                     headers={'content-type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except (OSError, ValueError):
+        return None
+
+
 class Host:
     def __init__(self, name, spec):
         self.name = name
         self.spec = spec
+        self.in_policy = bool(spec.get('_policy'))
         self.local = bool(spec.get('local'))
         self.slots = int(spec.get('slots') or 1)
         self.rank = spec.get('rank', 100)
@@ -367,6 +389,7 @@ class Farm:
         self.hosts = {n: Host(n, with_policy(n, h, policy)) for n, h in spec['hosts'].items()}
         # Live headroom (load and temperature) limits each host below its slots; "live": false turns it off.
         self.live = bool(spec.get('live', os.environ.get('WFARM_LIVE', '1') != '0'))
+        self.hub_more = None
         local = [h for h in self.hosts.values() if h.local]
         self.local_dir = Path(os.path.expanduser(spec.get('local_dir') or (local[0].dir if local else '.')))
         self.state_path = self.dir / 'state.json'
@@ -531,7 +554,40 @@ class Farm:
             self.say(f'{h.name}: CPU at its temperature limit ({t}); no new jobs until it cools'
                      if hot else f'{h.name}: cooled ({t}); takes jobs again')
             hs['hot'] = hot
-        return free
+        more = (self.hub_more or {}).get(h.spec.get('fleet') or h.name) if h.in_policy else None
+        return free if more is None else min(free, more)
+
+    # --- the compute hub (AMM /api/fleet/cpu): one ledger across every batch -----------------
+    def hub_hold(self):
+        """Tell the hub what this run holds on each policy host; keep its answer of what may be added.
+        No hub (venge away, a peer AMM, "hub": false) leaves the local rule alone in charge."""
+        self.hub_more = None
+        if not self.live or self.spec.get('hub') is False:
+            return
+        hold = {}
+        for h in self.hosts.values():
+            if h.in_policy:
+                hold[h.spec.get('fleet') or h.name] = len(self.running_on(h.name))
+        if not hold:
+            return
+        body = dict(requester=f'wfarm:{self.name}'[:64], hold={k: v for k, v in hold.items() if v},
+                    ttl_sec=max(300, 4 * int(self.spec.get('poll_s', 30))))
+        if self.state.get('hub_lease'):
+            body['lease_id'] = self.state['hub_lease']
+        ans = hub_call('/api/fleet/cpu/hold', body)
+        up = bool(ans and isinstance(ans.get('more'), dict))
+        if up != self.state.get('hub_up'):
+            self.say('compute hub: holding workers in its ledger' if up
+                     else 'compute hub unavailable; local rule only')
+            self.state['hub_up'] = up
+        if up:
+            self.state['hub_lease'] = ans.get('lease_id')
+            self.hub_more = ans['more']
+
+    def hub_release(self):
+        if self.state.get('hub_lease'):
+            hub_call(f'/api/fleet/cpu/release/{self.state["hub_lease"]}', {})
+            self.state['hub_lease'] = None
 
     def tail_copies(self, h, free):
         """With the queue empty, a free host runs a second copy of a job that will likely finish sooner
@@ -561,6 +617,7 @@ class Farm:
         return out
 
     def dispatch(self):
+        self.hub_hold()
         ready = {n for n, st in self.state['hosts'].items() if st['status'] == 'ready' and not st['busy']}
         orphan_s = int(self.spec.get('orphan_s', 900))
         order = list(self.hosts)
@@ -693,6 +750,7 @@ class Farm:
             if not offline():
                 self.regroup()
         self.pull()
+        self.hub_release()
         self.state['finished'] = now()
         self.save()
         self.say('finished: ' + json.dumps(summary(self.state)))
@@ -892,6 +950,18 @@ def cmd_place(argv):
             only = {x for x in next(it, '').split(',') if x}
         else:
             sys.exit(f'wfarm place: unknown argument {a!r}')
+    base = os.environ.get('WFARM_HUB', 'http://127.0.0.1:8765')
+    if base != 'off':
+        q = urllib.parse.urlencode(dict(workers=want, needs=','.join(sorted(needs)), hosts=','.join(sorted(only or []))))
+        try:
+            with urllib.request.urlopen(f'{base.rstrip("/")}/api/fleet/cpu?{q}', timeout=20) as r:
+                ans = json.loads(r.read().decode())
+            ans['place'] = ans.pop('place_fleet', ans.get('place'))
+            ans['source'] = 'hub'
+            print(json.dumps(ans, indent=1))
+            return 0
+        except (OSError, ValueError):
+            pass
     policy = fleet_policy()
     if not policy:
         sys.exit('wfarm place: no fleet policy (policy/fleet-hosts.json)')
@@ -904,7 +974,7 @@ def cmd_place(argv):
         if k > 0:
             place[n] = k
             left -= k
-    out = dict(want=want, needs=sorted(needs), place=place, unplaced=left, hosts=rows)
+    out = dict(want=want, needs=sorted(needs), place=place, unplaced=left, hosts=rows, source='local')
     wakeable = [n for n, r in rows.items() if r['status'] == 'asleep'
                 and (not policy[n].get('wake_for') or needs & set(policy[n]['wake_for']))]
     if left and wakeable:

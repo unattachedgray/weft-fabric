@@ -502,8 +502,15 @@ GPU tags and wake rule. The table below explains it; change the JSON, not a copy
 gives each at most `min(workers, 90% of its threads minus everything already busy)`, none while
 its CPU is at its temperature limit, filling machines in rank order. `wfarm run` applies the same
 rule at every poll to hosts named in the policy, and at the end of a batch runs a second copy of
-a long-running job on a free machine that would finish it sooner. GPU work is placed by AMM
-(`/api/fleet/place`), which reads VRAM and GPU state.
+a long-running job on a free machine that would finish it sooner.
+
+**AMM routes compute, as apicascade routes API calls.** GPU work: `/api/fleet/place` (VRAM, GPU
+state, GPU leases). CPU work: the hub AMM on venge keeps one ledger of batch workers per machine
+(`GET /api/fleet/cpu?workers=N`, `POST /api/fleet/cpu/place` with `reserve`, `/hold`, `/release`),
+reading this policy and fleet work's live readings, so two batches starting together cannot take
+the same room. `wfarm run` reports its workers there every round and takes no more than the hub
+allows; `wfarm place` asks the hub first. When venge is away (or `WFARM_HUB=off`), both fall back
+to the same rule computed locally.
 
 Live view of every machine's load, CPU temperature against its limit, heaviest work by systemd
 unit and the rk2 loops with their jobs: venge AMM `GET /api/fleet/work` (MCP `amm_fleet_work`,
