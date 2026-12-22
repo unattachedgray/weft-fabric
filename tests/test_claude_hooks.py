@@ -323,7 +323,8 @@ class LocalModelGuardTests(unittest.TestCase):
         manifest = json.loads((ROOT / "cli-targets.json").read_text(encoding="utf-8"))
         by_name = {c["name"]: c for c in manifest["clis"]}
         self.assertEqual(by_name["dsh"].get("instructions_source"), "principles/AGENTS.local-model.md")
-        self.assertEqual(by_name["hermes"].get("instructions_source"), "principles/AGENTS.local-model.md")
+        self.assertIsNone(by_name["hermes"].get("instructions"))
+        self.assertIsNone(by_name["hermes"].get("instructions_source"))
         self.assertTrue((ROOT / "principles" / "AGENTS.local-model.md").is_file())
 
 

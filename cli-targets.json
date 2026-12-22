@@ -234,12 +234,10 @@
       "detect": [
         "test -d $HOME/AI/harnesses/homes/hermes"
       ],
-      "instructions": "$HOME/AI/harnesses/homes/hermes/SOUL.md",
-      "instructions_source": "principles/AGENTS.local-model.md",
-      "method": "symlink",
+      "instructions": null,
       "machine_local": true,
       "skills_dir": null,
-      "note": "Hermes reads SOUL.md from HERMES_HOME as its global instruction slot; linking it to the local-model profile gives local/AMM sessions strict operating rules without touching Hermes's managed skills directory.",
+      "note": "Hermes runs as a persistent personal assistant (Meta Muse replacement) starting from upstream defaults: homes/hermes/SOUL.md is owner-managed from upstream DEFAULT_AGENT_IDENTITY rather than symlinked to principles/AGENTS.local-model.md, and Hermes keeps its own skills, memory (MEMORY.md/USER.md/FTS5), cron, and sessions. Fabric manages only its MCP adapters and the guard-bash terminal hook.",
       "post": [
         {
           "name": "Suno MCP",

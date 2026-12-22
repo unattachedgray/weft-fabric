@@ -43,7 +43,7 @@ later, optional step. A machine is fully useful without one.
 
 ```
 principles/AGENTS.md          shared operating principles (frontier CLIs) — byte-identical everywhere
-principles/AGENTS.local-model.md  strict imperative principles for local-model harnesses (dsh, hermes)
+principles/AGENTS.local-model.md  strict imperative principles for local-model coding harnesses (dsh; hermes keeps its own upstream-derived SOUL.md)
 principles/skills/<name>/     portable skills for every CLI
 plugins/<name>/               plugin skills, symlinked into every CLI; also the unatt marketplace
 cursor/*.mdc                  Cursor project rules (it has no global file — see below)

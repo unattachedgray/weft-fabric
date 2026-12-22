@@ -62,9 +62,12 @@ Remote: `github.com/unattachedgray/weft-fabric`
                               adapter lists ~/AGENTS.md in claudeMdExcludes —
                               only while that is still a shared principles symlink.
 
-~/.dsh/AGENTS.md  ~/AI/harnesses/homes/hermes/SOUL.md
+~/.dsh/AGENTS.md
                           └─► symlinks to principles/AGENTS.local-model.md
                               via `instructions_source` in cli-targets.json.
+                              (Hermes keeps its own upstream-derived `SOUL.md`
+                              under `~/AI/harnesses/homes/hermes/` for Muse-style
+                              personal-assistant use; Fabric does not overwrite it.)
 
 ~/.config/agents/MACHINE.md   per-machine, NOT in this repo, NOT synced, no symlink.
                           └─► the other half of the pair: what is true on THIS box
@@ -319,16 +322,27 @@ If this library should reach Cursor, do it through a per-project `AGENTS.md`
 rather than by writing into that directory. Ask the owner first; it is not
 wired today and that may be deliberate.
 
-### DeepSeek Harness (`dsh`) and Hermes (local-model profile)
+### DeepSeek Harness (`dsh`) and Hermes
 
-`~/.dsh/AGENTS.md` and `~/AI/harnesses/homes/hermes/SOUL.md` symlink to
-`principles/AGENTS.local-model.md` via the `instructions_source` field in
-`cli-targets.json`. Local 20B–35B models benefit from explicit imperative
-checklists (coding discipline, inline verification, 3-attempt stop rule) rather
-than the frontier "less is more" aphorisms. For `dsh`, the filename is fixed;
-`$DSH_HOME` moves the directory. For Pi/Pete, Pete's `lib/operating.mjs` carries
-the dynamic tool-scoped local-model checklist and strips the duplicate ancestor
-`~/AGENTS.md` block on `before_agent_start`.
+`~/.dsh/AGENTS.md` symlinks to `principles/AGENTS.local-model.md` via the
+`instructions_source` field in `cli-targets.json`. Local 20B–35B coding models
+benefit from explicit imperative checklists (coding discipline, inline
+verification, 3-attempt stop rule) rather than the frontier "less is more"
+aphorisms. For `dsh`, the filename is fixed; `$DSH_HOME` moves the directory.
+For Pi/Pete, Pete's `lib/operating.mjs` carries the dynamic tool-scoped
+local-model checklist and strips the duplicate ancestor `~/AGENTS.md` block on
+`before_agent_start`.
+
+**Hermes Agent is deliberately different (owner, 2026-12-22):** unlike the
+minimal-context coding harnesses (`dsh`, `Pi`, `OpenCode Secure`), Hermes is
+configured from its upstream defaults to serve as a persistent personal
+assistant (Meta Muse replacement). Its `~/AI/harnesses/homes/hermes/SOUL.md` is
+a real, owner-managed file starting from upstream `DEFAULT_AGENT_IDENTITY` (not
+symlinked to `AGENTS.local-model.md`), and `cli-targets.json` sets
+`"instructions": null` so `wagent sync` never overwrites it. Hermes keeps full
+upstream persistence (`MEMORY.md`, `USER.md`, FTS5 recall, skills, cron,
+plugins) while retaining only Fabric's MCP adapters and the `guard-bash`
+terminal safety hook.
 
 Its skill roots, in the order it scans them, are `<projectRoot>/.dsh/skills`,
 `<projectRoot>/.agents/skills`, the configured `customSkillDirs`, `~/.dsh/skills`
