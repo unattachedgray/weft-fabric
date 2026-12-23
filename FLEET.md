@@ -512,6 +512,21 @@ the same room. `wfarm run` reports its workers there every round and takes no mo
 allows; `wfarm place` asks the hub first. When venge is away (or `WFARM_HUB=off`), both fall back
 to the same rule computed locally.
 
+**Say what data a job needs (2026-12-23).** Give `wamm place`, `wamm run`, `wfarm place` or the API
+each large input with its size and every place that has it, for example
+`--input model=20000@sd,internet --output-mb 50` (MB; machines or `internet`; default: the machine
+that asks). AMM takes the quickest source for each machine and ranks by finish time: data in, model
+load, run, results back. When a GPU that already has the data is occupied, the answer compares
+waiting with moving: `route: wait` if AMM can tell it frees up soon enough, otherwise `break_even_s`
+says how long waiting is still worth it. `wamm run --wait SECONDS` queues there. Speeds are measured
+on demand and kept for an hour (`GET /api/fleet/links`). Measured: sd is off the home network, so
+venge to sd is about 35 Mbit/s but sd to venge about 200, and sd downloads from the internet
+itself at about 200. Never push to sd a file it can download.
+
+**Chat goes to the fleet address.** Use `http://127.0.0.1:8765/fleet/agent/v1` (tools, 65K window) or
+`/fleet/v1`, never one machine's own port, unless the work must stay on that machine. It uses the GPU
+that has the model loaded and free before it loads a second copy.
+
 Live view of every machine's load, CPU temperature against its limit, heaviest work by systemd
 unit and the rk2 loops with their jobs: venge AMM `GET /api/fleet/work` (MCP `amm_fleet_work`,
 also through `wamm-mcp` and `wptc`), the Fluxglass fleet tile and FLEET WORK section on venge's

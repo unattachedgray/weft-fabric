@@ -937,9 +937,11 @@ def probe_fleet_host(name, p):
 
 
 def cmd_place(argv):
-    """`wfarm place [N] [--needs gpu,...] [--hosts a,b]`: where N single-thread workers fit now,
-    filled in policy rank order. JSON: place {host: workers}, unplaced, and each host's reading."""
-    want, needs, only = 0, set(), None
+    """`wfarm place [N] [--needs gpu,...] [--hosts a,b] [--input NAME=MB[@places]]... [--output-mb MB]`:
+    where N single-thread workers fit now, filled in policy rank order. With --input, machines that
+    would have the data sooner come first (places: machines or `internet`; default this machine).
+    JSON: place {host: workers}, unplaced, and each host's reading."""
+    want, needs, only, inputs, output_mb = 0, set(), None, [], 0.0
     it = iter(argv)
     for a in it:
         if a.isdigit():
@@ -948,13 +950,30 @@ def cmd_place(argv):
             needs = {x for x in next(it, '').split(',') if x}
         elif a == '--hosts':
             only = {x for x in next(it, '').split(',') if x}
+        elif a in ('--input', '--output-mb'):
+            text = next(it, '')
+            try:
+                if a == '--output-mb':
+                    output_mb = float(text)
+                else:
+                    item, _, at = text.partition('@')
+                    name, mb = item.split('=', 1)
+                    inputs.append({'name': name, 'mb': float(mb), 'at': [x for x in at.split(',') if x]})
+            except ValueError:
+                sys.exit(f'wfarm place: {a} {text!r}: use NAME=MB or NAME=MB@sd,internet, and a number for --output-mb')
         else:
             sys.exit(f'wfarm place: unknown argument {a!r}')
     base = os.environ.get('WFARM_HUB', 'http://127.0.0.1:8765')
     if base != 'off':
         q = urllib.parse.urlencode(dict(workers=want, needs=','.join(sorted(needs)), hosts=','.join(sorted(only or []))))
         try:
-            with urllib.request.urlopen(f'{base.rstrip("/")}/api/fleet/cpu?{q}', timeout=20) as r:
+            req = f'{base.rstrip("/")}/api/fleet/cpu?{q}'
+            if inputs or output_mb:
+                body = dict(workers=want, needs=sorted(needs), hosts=sorted(only) if only else None, inputs=inputs,
+                            output_mb=output_mb, origin=this_hostname(), requester='wfarm-place')
+                req = urllib.request.Request(f'{base.rstrip("/")}/api/fleet/cpu/place', json.dumps(body).encode(),
+                                             {'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=60 if inputs else 20) as r:
                 ans = json.loads(r.read().decode())
             ans['place'] = ans.pop('place_fleet', ans.get('place'))
             ans['source'] = 'hub'
@@ -962,6 +981,8 @@ def cmd_place(argv):
             return 0
         except (OSError, ValueError):
             pass
+    if inputs or output_mb:
+        print('wfarm place: the hub did not answer, so transfer time is not counted', file=sys.stderr)
     policy = fleet_policy()
     if not policy:
         sys.exit('wfarm place: no fleet policy (policy/fleet-hosts.json)')

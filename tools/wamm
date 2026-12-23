@@ -1462,7 +1462,7 @@ def _mcp_tool_defs() -> list[dict[str, Any]]:
         },
         {
             "name": "amm_fleet_place",
-            "description": "Choose the best GPU node across venge, sd, and alienware for compute, llm, or video; optionally reserve a lease.",
+            "description": "Choose the best GPU node across venge, sd, and alienware for compute, llm, or video; optionally reserve a lease. For a job that needs large files, pass `inputs` (size and every place that has them): it then ranks by finish time including the transfer, and says when waiting for a busy machine that has the data is faster (route=wait).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1475,6 +1475,13 @@ def _mcp_tool_defs() -> list[dict[str, Any]]:
                     "reserve": {"type": "boolean", "default": False},
                     "requester": {"type": "string", "default": "mac-mcp"},
                     "ttl_sec": {"type": "integer", "default": 1800},
+                    "inputs": {"type": "array", "items": {"type": "object", "required": ["name", "mb"], "properties": {
+                        "name": {"type": "string"}, "mb": {"type": "number"},
+                        "at": {"type": "array", "items": {"type": "string"},
+                               "description": "venge, sd, work, mac, alienware or internet; empty: this machine"}}}},
+                    "output_mb": {"type": "number", "default": 0},
+                    "run_sec": {"type": "number"},
+                    "wait_sec": {"type": "integer", "default": 0},
                 },
             },
             "annotations": rw,
@@ -1754,8 +1761,10 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             "requester": str(a.get("requester") or "mac-mcp"),
             "ttl_sec": int(a.get("ttl_sec") or 1800),
             "force_refresh": True,
+            "wait_sec": int(a.get("wait_sec") or 0),
+            **transfer_fields(a.get("inputs"), float(a.get("output_mb") or 0), a.get("run_sec")),
         }
-        return api_call("/api/fleet/place", body, target="hub", timeout=35.0)
+        return api_call("/api/fleet/place", body, target="hub", timeout=60.0 + int(a.get("wait_sec") or 0))
     if name == "amm_gpu_lease_release":
         lid = urllib.parse.quote(str(a["lease_id"]), safe="")
         return api_call(f"/api/gpu/lease/{lid}/release", {"outcome": str(a.get("outcome") or "done")}, target=target)
@@ -2306,6 +2315,34 @@ def cmd_chat(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_input(text: str) -> dict[str, Any]:
+    """NAME=MB[@place,place]: one file a job needs. Places are machines or "internet"; none: this machine."""
+    name, eq, rest = text.partition("=")
+    size, _, at = rest.partition("@")
+    try:
+        mb = float(size)
+    except ValueError:
+        mb = -1.0
+    if not eq or not name or mb < 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: use NAME=MB or NAME=MB@sd,internet")
+    return {"name": name, "mb": mb, "at": [x for x in at.split(",") if x]}
+
+
+def transfer_fields(inputs: list[dict[str, Any]] | None, output_mb: float, run_sec: Any) -> dict[str, Any]:
+    """What the hub needs to add transfer time to placement; {} when the job moves no data."""
+    if not inputs and not output_mb:
+        return {}
+    return {"origin": socket.gethostname().split(".")[0], "inputs": inputs or [], "output_mb": float(output_mb or 0),
+            "run_sec": run_sec}
+
+
+def add_transfer_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--input", action="append", type=parse_input, metavar="NAME=MB[@PLACES]",
+                   help="file the job needs and every place that has it (machines or internet); default: this machine")
+    p.add_argument("--output-mb", type=float, default=0.0, help="size of the results that come back here")
+    p.add_argument("--run-sec", type=float, default=None, help="expected run time")
+
+
 def cmd_place(args: argparse.Namespace) -> int:
     if args.wake_if_needed:
         snap = fleet_snapshot(force=True)
@@ -2324,8 +2361,10 @@ def cmd_place(args: argparse.Namespace) -> int:
         "only_target": args.only_target,
         "reserve": False,
         "force_refresh": True,
+        **transfer_fields(args.input, args.output_mb, args.run_sec),
     }
-    res = api_call("/api/fleet/place", body, target="hub", timeout=30.0)
+    # A machine whose link was never timed is timed first, once.
+    res = api_call("/api/fleet/place", body, target="hub", timeout=60.0)
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
@@ -2362,9 +2401,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "require_token": True,
                 "request_id": req_id,
                 "force_refresh": True,
+                "wait_sec": int(args.wait),
+                **transfer_fields(args.input, args.output_mb, args.run_sec),
             },
             target="hub",
-            timeout=35.0,
+            timeout=60.0 + int(args.wait),
         )
         if not place.get("ok") or not place.get("lease"):
             print(json.dumps(place, indent=2), file=sys.stderr)
@@ -2729,6 +2770,7 @@ def build_parser() -> argparse.ArgumentParser:
     ppl.add_argument("--only-target", default=None)
     ppl.add_argument("--wake-if-needed", action="store_true")
     ppl.add_argument("--full-speed", action="store_true")
+    add_transfer_args(ppl)
 
     pr = sub.add_parser("run", help="Lease a fleet GPU and execute a command remotely over SSH")
     pr.add_argument("--target", default="auto", help="auto | venge | sd | alienware")
@@ -2742,6 +2784,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--wake", action="store_true")
     pr.add_argument("--full-speed", action="store_true")
     pr.add_argument("--no-evict-idle", action="store_true")
+    pr.add_argument("--wait", type=int, default=0, help="seconds to queue for a busy GPU when that beats moving the data (max 300)")
+    add_transfer_args(pr)
     pr.add_argument("command", nargs=argparse.REMAINDER)
 
     pg = sub.add_parser("generate", help="Generate image/video via AMM Quick Studio and download output")
