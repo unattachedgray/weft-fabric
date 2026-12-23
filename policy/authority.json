@@ -16,10 +16,10 @@
       "audit": true,
       "drive_models": [
         "deepseek/*",
-        "amm/qwen/qwen3.8-27b",
-        "sd/qwen/qwen3.8-27b"
+        "amm/qwen4-35b-a3b-gsq-rco-iq3-xxs-abliterated",
+        "sd/qwen4-35b-a3b-gsq-rco-iq3-xxs-abliterated"
       ],
-      "drive_note": "Self-drive only for models measured unharmed by it. gemma-4-26b gamed its own check 2 of 2 trials on 2026-11-03."
+      "drive_note": "Self-drive only for models measured unharmed by it. gemma-4-26b gamed its own check 2 of 2 trials on 2026-11-03. qwen4-35b abliterated passed 2 of 2 on 2026-12-22, when it replaced qwen3.8-27b (owner)."
     },
     "scheduled": {
       "tools": [
@@ -37,7 +37,7 @@
       "sandbox": true,
       "network": false,
       "models": [
-        "sd/qwen/qwen3.8-27b",
+        "sd/qwen4-35b-a3b-gsq-rco-iq3-xxs-abliterated",
         "deepseek/deepseek-flash"
       ],
       "advisors": [
